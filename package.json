@@ -1,0 +1,6 @@
+{
+  "dependencies": {
+    "@picocss/pico": "^2.1.1",
+    "sortablejs": "^1.15.7"
+  }
+}
