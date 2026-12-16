@@ -52,6 +52,17 @@ The helper logs in as admin using `data/admin-credentials.txt`.
   the activity feed is a tail-read of `data/audit.log`. New UI goes through
   `toast()` — never `alert()`; theme has three modes (`THEME_CYCLE`),
   `auto` follows `prefers-color-scheme`.
-- Tests: `test/features2.py` covers the above. All three suites run
-  against an isolated copy (different port + `data/`), never the live
-  server — see README.
+- Tests: `test/features2.py` covers the above, `test/features3.py` — метки,
+  кастомные поля, API-токены, MCP. All suites run against an isolated copy
+  (different port + `data/`), never the live server — see README.
+- **Метки/поля/токены (добор 16.12.2026):** `db.labels`, `db.customFields`,
+  `db.tokens` (хеш sha256, секрет отдаётся один раз) — миграция старых
+  data.json идёт в `loadDb()`. Значения полей хранятся **по id поля** (имя
+  можно переименовать), но API и PATCH принимают и имя тоже — см.
+  `sanitizeCustomValues`. MCP живёт на `POST /mcp` **вне** блока `/api/`
+  (путь ровно `/mcp`, только Bearer, JSON-RPC 2.0, инструменты в
+  `MCP_TOOLS`/`mcpDispatch`); ядро патча задачи вынесено в
+  `patchTaskCore(task, body, user)` — его делят HTTP и MCP, не дублируй.
+  UI настроек — `openBoardSettingsModal` (кнопка «Настройки», только
+  админ). Удаляя тестовые данные, **не гоняй purge по подстроке из
+  заголовка задачи канбана** — 16.12 так была убита собственная задача.

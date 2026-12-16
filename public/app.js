@@ -107,6 +107,7 @@ function render() {
   $('#btn-report').hidden = !admin;
   $('#btn-dashboard').hidden = !admin;
   $('#btn-activity').hidden = !admin;
+  $('#btn-board-settings').hidden = !admin;
   $('#btn-trash').hidden = !admin;
   $('#btn-new-task').hidden = !admin;
   renderUserFilter(admin);
@@ -224,6 +225,11 @@ function assigneesHtml(t) {
 // shared badges: open blockers, recurring, checklist progress, comment count
 function taskFlagsHtml(t) {
   let out = '';
+  // метки — цветные чипы, первыми (как label chips в triageboard)
+  for (const lid of t.labels || []) {
+    const l = (state.labels || []).find((x) => x.id === lid);
+    if (l) out += '<span class="label-chip" style="background:' + esc(l.color) + '">' + esc(l.name) + '</span>';
+  }
   const blockers = (t.blockedBy || [])
     .map((id) => state.tasks.find((x) => x.id === id))
     .filter((b) => b && b.column !== 'done');
@@ -360,10 +366,22 @@ function renderBoard() {
         if (shows) badges += '<span class="badge show" title="Показана ' + shows + ' чел. вне назначения">★ вне назначения</span>';
       }
 
+      // кастомные поля — тихий чип с первым значением, если есть
+      const cvEntries = Object.entries(t.customValues || {});
+      let cvBadge = '';
+      if (cvEntries.length) {
+        const f = (state.fields || []).find((x) => x.id === cvEntries[0][0]);
+        if (f) {
+          cvBadge =
+            '<span class="badge cv" title="' + esc(f.name) + '">' +
+            esc(f.name) + ': ' + esc(String(cvEntries[0][1])) + '</span>';
+        }
+      }
+
       card.innerHTML =
         '<div class="card-title">' + esc(t.title) + '</div>' +
         (t.desc ? '<div class="card-desc">' + esc(t.desc) + '</div>' : '') +
-        '<div class="card-meta">' + priBadge + attBadge + taskFlagsHtml(t) + chips + badges + '</div>';
+        '<div class="card-meta">' + priBadge + attBadge + taskFlagsHtml(t) + cvBadge + chips + badges + '</div>';
 
       card.addEventListener('click', () => {
         if (Date.now() - lastDragAt < 250) return;
@@ -738,6 +756,74 @@ function blockersHtml(t, editable) {
   );
 }
 
+// секция «Метки» в карточке: админ отмечает чекбоксы, юзер видит чипы
+function labelsHtml(t, editable) {
+  const all = state.labels || [];
+  const cur = t.labels || [];
+  if (!editable) {
+    const chips = cur
+      .map((lid) => {
+        const l = all.find((x) => x.id === lid);
+        return l ? '<span class="label-chip" style="background:' + esc(l.color) + '">' + esc(l.name) + '</span>' : '';
+      })
+      .join('');
+    return (
+      '<fieldset><legend>Метки</legend>' +
+      (chips || '<span class="muted small">нет</span>') +
+      '</fieldset>'
+    );
+  }
+  if (!all.length) {
+    return (
+      '<fieldset><legend>Метки</legend>' +
+      '<span class="muted small">Меток нет — создай в «Настройки доски».</span></fieldset>'
+    );
+  }
+  const boxes = all
+    .map(
+      (l) =>
+        '<label class="check-row"><input type="checkbox" data-lid="' + esc(l.id) + '"' +
+        (cur.includes(l.id) ? ' checked' : '') + '> ' +
+        '<span class="label-chip" style="background:' + esc(l.color) + '">' + esc(l.name) + '</span></label>'
+    )
+    .join('');
+  return '<fieldset><legend>Метки</legend>' + boxes + '</fieldset>';
+}
+
+// секция «Поля задачи»: админ вводит значения, юзер видит
+function fieldsHtml(t, editable) {
+  const fields = state.fields || [];
+  if (!fields.length) {
+    return editable
+      ? '<fieldset><legend>Поля</legend><span class="muted small">Своих полей нет — создай в «Настройки доски».</span></fieldset>'
+      : '';
+  }
+  const vals = t.customValues || {};
+  const rows = fields
+    .map((f) => {
+      const v = f.id in vals ? vals[f.id] : '';
+      if (!editable) {
+        return v === '' || v === undefined
+          ? ''
+          : '<div class="side-row"><span>' + esc(f.name) + '</span><b>' + esc(String(v)) + '</b></div>';
+      }
+      if (f.type === 'checkbox') {
+        return (
+          '<label class="check-row"><input type="checkbox" data-fid="' + esc(f.id) + '"' +
+          (v ? ' checked' : '') + '> ' + esc(f.name) + '</label>'
+        );
+      }
+      const inputType = f.type === 'number' ? 'number' : f.type === 'date' ? 'date' : 'text';
+      return (
+        '<label class="fld-row"><span>' + esc(f.name) + '</span>' +
+        '<input type="' + inputType + '" data-fid="' + esc(f.id) + '" value="' + esc(String(v ?? '')) + '"></label>'
+      );
+    })
+    .join('');
+  if (!rows) return '';
+  return '<fieldset><legend>Поля задачи</legend>' + rows + '</fieldset>';
+}
+
 function repeatRowHtml(t, editable) {
   const cur = t.repeat || '';
   if (!editable) {
@@ -918,6 +1004,42 @@ function wireTaskSections(t, editable) {
         })
       );
     }
+
+    // метки: чекбоксы шлём целиком
+    document.querySelectorAll('input[data-lid]').forEach((cb) => {
+      cb.addEventListener(
+        'change',
+        wrapAsync(async () => {
+          const labels = [...document.querySelectorAll('input[data-lid]:checked')].map((x) => x.dataset.lid);
+          const r = await api('PATCH', '/api/tasks/' + t.id, { labels });
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+        })
+      );
+    });
+
+    // кастомные поля: каждое значение шлём при изменении (изменение имени поля запрещено сервером)
+    document.querySelectorAll('input[data-fid]').forEach((inp) => {
+      const ev = inp.type === 'checkbox' ? 'change' : 'change';
+      inp.addEventListener(
+        ev,
+        wrapAsync(async () => {
+          const cur = state.tasks.find((x) => x.id === t.id) || t;
+          const values = Object.assign({}, cur.customValues || {});
+          if (inp.type === 'checkbox') {
+            if (inp.checked) values[inp.dataset.fid] = true;
+            else delete values[inp.dataset.fid];
+          } else if (inp.value === '') {
+            delete values[inp.dataset.fid];
+          } else {
+            values[inp.dataset.fid] = inp.value;
+          }
+          const r = await api('PATCH', '/api/tasks/' + t.id, { customValues: values });
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+        })
+      );
+    });
   }
 }
 
@@ -1007,6 +1129,8 @@ function openAdminTaskModal(t) {
     '<div class="side-row"><span>Создано</span><span class="muted small">' + fmtDate(t.createdAt) + '</span></div>' +
     '<div class="side-row"><span>Изменено</span><span class="muted small">' + fmtDate(t.updatedAt) + '</span></div>' +
     blockersHtml(t, true) +
+    labelsHtml(t, true) +
+    fieldsHtml(t, true) +
     '<fieldset><legend>Назначено</legend>' +
     (assigneeBoxes || '<span class="muted">Пользователей нет</span>') +
     '</fieldset>' +
@@ -1096,6 +1220,8 @@ function openUserTaskModal(t) {
     '<div class="side-row"><span>Создано</span><span class="muted small">' + fmtDate(t.createdAt) + '</span></div>' +
     '<div class="side-row"><span>Изменено</span><span class="muted small">' + fmtDate(t.updatedAt) + '</span></div>' +
     blockersHtml(t, false) +
+    labelsHtml(t, false) +
+    fieldsHtml(t, false) +
     '</aside>' +
     '</div>';
 
@@ -1418,6 +1544,7 @@ function openPalette() {
     { label: 'Новая задача', hint: 'админ', run: () => openNewTaskModal(), adminOnly: true },
     { label: 'Отчёт за период', run: () => openReportModal(), adminOnly: true },
     { label: 'Дашборд', run: () => openDashboardModal(), adminOnly: true },
+    { label: 'Настройки доски (метки, поля, токены)', run: () => openBoardSettingsModal(), adminOnly: true },
     {
       label: viewMode === 'list' ? 'Вид: доска (карточки)' : 'Вид: список (таблица)',
       run: () => {
@@ -2091,6 +2218,216 @@ async function openActivityModal() {
   );
 }
 
+// ---------- board settings: labels, custom fields, API tokens ----------
+
+const LABEL_PALETTE = ['#6e8bff', '#4dd4ac', '#ffb547', '#ff5c7a', '#c4b5fd', '#38bdf8', '#f472b6', '#94a3b8'];
+
+function colorPickerHtml(selected) {
+  return LABEL_PALETTE.map(
+    (c) =>
+      '<button type="button" class="color-dot' + (c === selected ? ' sel' : '') + '" data-color="' + c +
+      '" style="background:' + c + '" title="' + c + '"></button>'
+  ).join('');
+}
+
+async function openBoardSettingsModal() {
+  const labels = state.labels || [];
+  const fields = state.fields || [];
+  const tokensData = await api('GET', '/api/tokens');
+  const tokens = tokensData.tokens || [];
+
+  const labelRows = labels
+    .map(
+      (l) =>
+        '<div class="set-row" data-lid="' + esc(l.id) + '">' +
+        '<span class="label-chip" style="background:' + esc(l.color) + '">' + esc(l.name) + '</span>' +
+        '<button type="button" class="btn small" data-act="rename">Переименовать</button>' +
+        '<button type="button" class="btn small danger" data-act="del">Удалить</button>' +
+        '</div>'
+    )
+    .join('') || '<div class="muted small">Меток нет.</div>';
+
+  const typeTitles = { text: 'текст', number: 'число', date: 'дата', checkbox: 'галочка' };
+  const fieldRows = fields
+    .map(
+      (f) =>
+        '<div class="set-row" data-fid="' + esc(f.id) + '">' +
+        '<b>' + esc(f.name) + '</b> <span class="muted small">(' + esc(typeTitles[f.type] || f.type) + ')</span>' +
+        '<button type="button" class="btn small danger" data-act="del">Удалить</button>' +
+        '</div>'
+    )
+    .join('') || '<div class="muted small">Полей нет.</div>';
+
+  const tokenRows = tokens
+    .map(
+      (tk) =>
+        '<div class="set-row" data-tid="' + esc(tk.id) + '">' +
+        '<code class="side-id">' + esc(tk.prefix) + '…</code> <b>' + esc(tk.name) + '</b>' +
+        '<span class="muted small">' + esc(tk.owner) +
+        (tk.lastUsedAt ? ', использован ' + fmtDate(tk.lastUsedAt) : ', не использован') + '</span>' +
+        '<button type="button" class="btn small danger" data-act="del">Отозвать</button>' +
+        '</div>'
+    )
+    .join('') || '<div class="muted small">Токенов нет.</div>';
+
+  const body =
+    '<fieldset><legend>Метки</legend>' +
+    '<div id="set-labels">' + labelRows + '</div>' +
+    '<div class="form-row">' +
+    '<input id="new-label-name" placeholder="название метки" maxlength="40">' +
+    '<span id="new-label-colors" class="color-picker">' + colorPickerHtml(LABEL_PALETTE[0]) + '</span>' +
+    '<button type="button" class="btn primary" id="add-label">Добавить</button>' +
+    '</div></fieldset>' +
+
+    '<fieldset><legend>Кастомные поля задач</legend>' +
+    '<div id="set-fields">' + fieldRows + '</div>' +
+    '<div class="form-row">' +
+    '<input id="new-field-name" placeholder="название поля" maxlength="40">' +
+    '<select id="new-field-type">' +
+    '<option value="text">текст</option>' +
+    '<option value="number">число</option>' +
+    '<option value="date">дата</option>' +
+    '<option value="checkbox">галочка</option>' +
+    '</select>' +
+    '<button type="button" class="btn primary" id="add-field">Добавить</button>' +
+    '</div>' +
+    '<p class="muted small">Тип после создания не меняется: старые значения под ним уже лежат.</p>' +
+    '</fieldset>' +
+
+    '<fieldset><legend>API-токены</legend>' +
+    '<p class="muted small">Токен даёт доступ к REST API и MCP (<code>POST /mcp</code>) с правами его ' +
+    'создателя. Секрет показывается один раз. Шапка: <code>Authorization: Bearer kb_…</code></p>' +
+    '<div id="set-tokens">' + tokenRows + '</div>' +
+    '<div class="form-row">' +
+    '<input id="new-token-name" placeholder="название (для чего)" maxlength="60">' +
+    '<button type="button" class="btn primary" id="add-token">Создать токен</button>' +
+    '</div>' +
+    '<div id="token-secret" class="token-secret" hidden></div>' +
+    '</fieldset>';
+
+  openModal('Настройки доски', body, [{ label: 'Закрыть', class: 'btn', onClick: closeModal }]);
+
+  // --- метки ---
+  const colorState = { color: LABEL_PALETTE[0] };
+  document.querySelectorAll('#new-label-colors .color-dot').forEach((dot) => {
+    dot.addEventListener('click', () => {
+      colorState.color = dot.dataset.color;
+      document.querySelectorAll('#new-label-colors .color-dot').forEach((d) => d.classList.toggle('sel', d === dot));
+    });
+  });
+
+  const addLabel = wrapAsync(async () => {
+    const inp = document.getElementById('new-label-name');
+    const name = inp.value.trim();
+    if (!name) return toast('Введи название метки', 'error');
+    await api('POST', '/api/labels', { name, color: colorState.color });
+    await loadState();
+    openBoardSettingsModal();
+    toast('Метка «' + name + '» добавлена', 'success');
+  });
+  document.getElementById('add-label').addEventListener('click', addLabel);
+
+  document.querySelectorAll('#set-labels [data-act="rename"]').forEach((btn) => {
+    btn.addEventListener(
+      'click',
+      wrapAsync(async () => {
+        const row = btn.closest('.set-row');
+        const lid = row.dataset.lid;
+        const cur = (state.labels || []).find((l) => l.id === lid);
+        const name = prompt('Новое название метки:', cur ? cur.name : '');
+        if (!name || !name.trim()) return;
+        await api('PATCH', '/api/labels/' + lid, { name: name.trim() });
+        await loadState();
+        openBoardSettingsModal();
+      })
+    );
+  });
+  document.querySelectorAll('#set-labels [data-act="del"]').forEach((btn) => {
+    btn.addEventListener(
+      'click',
+      wrapAsync(async () => {
+        const row = btn.closest('.set-row');
+        if (!confirm('Удалить метку? Она исчезнет со всех задач.')) return;
+        await api('DELETE', '/api/labels/' + row.dataset.lid);
+        await loadState();
+        openBoardSettingsModal();
+        toast('Метка удалена', 'success');
+      })
+    );
+  });
+
+  // --- поля ---
+  document.getElementById('add-field').addEventListener(
+    'click',
+    wrapAsync(async () => {
+      const inp = document.getElementById('new-field-name');
+      const name = inp.value.trim();
+      if (!name) return toast('Введи название поля', 'error');
+      const type = document.getElementById('new-field-type').value;
+      await api('POST', '/api/fields', { name, type });
+      await loadState();
+      openBoardSettingsModal();
+      toast('Поле «' + name + '» добавлено', 'success');
+    })
+  );
+  document.querySelectorAll('#set-fields [data-act="del"]').forEach((btn) => {
+    btn.addEventListener(
+      'click',
+      wrapAsync(async () => {
+        const row = btn.closest('.set-row');
+        if (!confirm('Удалить поле? Его значения исчезнут со всех задач.')) return;
+        await api('DELETE', '/api/fields/' + row.dataset.fid);
+        await loadState();
+        openBoardSettingsModal();
+        toast('Поле удалено', 'success');
+      })
+    );
+  });
+
+  // --- токены ---
+  document.getElementById('add-token').addEventListener(
+    'click',
+    wrapAsync(async () => {
+      const inp = document.getElementById('new-token-name');
+      const name = inp.value.trim();
+      if (!name) return toast('Введи название токена', 'error');
+      const r = await api('POST', '/api/tokens', { name });
+      inp.value = '';
+      await loadState();
+      await openBoardSettingsModal();
+      const box = document.getElementById('token-secret');
+      if (box && r.secret) {
+        box.hidden = false;
+        box.innerHTML =
+          '<b>Секрет (показывается один раз, сохрани сейчас):</b>' +
+          '<code id="secret-value">' + esc(r.secret) + '</code>' +
+          '<button type="button" class="btn small" id="copy-secret">Копировать</button>';
+        document.getElementById('copy-secret').addEventListener('click', () => {
+          navigator.clipboard.writeText(r.secret).then(
+            () => toast('Скопировано', 'success'),
+            () => toast('Не удалось скопировать', 'error')
+          );
+        });
+        box.scrollIntoView({ block: 'nearest' });
+      }
+      toast('Токен создан', 'success');
+    })
+  );
+  document.querySelectorAll('#set-tokens [data-act="del"]').forEach((btn) => {
+    btn.addEventListener(
+      'click',
+      wrapAsync(async () => {
+        const row = btn.closest('.set-row');
+        if (!confirm('Отозвать токен? Доступ по нему перестанет работать.')) return;
+        await api('DELETE', '/api/tokens/' + row.dataset.tid);
+        await loadState();
+        openBoardSettingsModal();
+        toast('Токен отозван', 'success');
+      })
+    );
+  });
+}
+
 // ---------- init ----------
 
 function wireStatic() {
@@ -2128,6 +2465,7 @@ function wireStatic() {
   $('#btn-trash').addEventListener('click', wrapAsync(openTrashModal));
   $('#btn-report').addEventListener('click', openReportModal);
   $('#btn-activity').addEventListener('click', wrapAsync(openActivityModal));
+  $('#btn-board-settings').addEventListener('click', wrapAsync(openBoardSettingsModal));
   $('#btn-dashboard').addEventListener('click', wrapAsync(openDashboardModal));
   $('#btn-search').addEventListener('click', openPalette);
   $('#btn-view').addEventListener('click', () => {

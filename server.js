@@ -43,9 +43,13 @@ function loadDb() {
     if (!Array.isArray(db.users) || !Array.isArray(db.tasks) || typeof db.sessions !== 'object') {
       throw new Error('bad data shape');
     }
+    // миграция: новые схемы для старых data.json
+    if (!Array.isArray(db.labels)) db.labels = [];
+    if (!Array.isArray(db.customFields)) db.customFields = [];
+    if (!Array.isArray(db.tokens)) db.tokens = [];
   } catch (e) {
     if (e.code !== 'ENOENT') console.error('db load failed, starting fresh:', e.message);
-    db = { users: [], tasks: [], sessions: {} };
+    db = { users: [], tasks: [], sessions: {}, labels: [], customFields: [], tokens: [] };
   }
 }
 
@@ -152,6 +156,19 @@ function parseCookies(req) {
 }
 
 function currentUser(req) {
+  // API-токен (Authorization: Bearer kb_...) — работает вместо сессии;
+  // права токена = права его создателя (как в board-planner: токен наследует роль)
+  const auth = req.headers.authorization;
+  if (auth && /^Bearer\s+/i.test(auth)) {
+    const raw = auth.replace(/^Bearer\s+/i, '').trim();
+    const rawHash = crypto.createHash('sha256').update(raw).digest('hex');
+    const tok = (db.tokens || []).find((t) => t.hash === rawHash);
+    if (!tok) return null;
+    const user = db.users.find((u) => u.id === tok.userId);
+    if (!user) return null;
+    tok.lastUsedAt = nowIso();
+    return user;
+  }
   const token = parseCookies(req).kb_token;
   if (!token) return null;
   const sess = db.sessions[token];
@@ -220,6 +237,11 @@ function publicTask(task, user) {
     checklist: Array.isArray(task.checklist) ? task.checklist : [],
     blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy : [],
     repeat: REPEATS.includes(task.repeat) ? task.repeat : '',
+    labels: Array.isArray(task.labels) ? task.labels : [],
+    customValues:
+      task.customValues && typeof task.customValues === 'object' && !Array.isArray(task.customValues)
+        ? task.customValues
+        : {},
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   };
@@ -414,6 +436,8 @@ function apiState(req, res) {
     users: db.users.map((u) => ({ id: u.id, login: u.login, role: u.role })),
     tasks: tasks.map((t) => publicTask(t, user)),
     columns: COLUMNS,
+    labels: db.labels,
+    fields: db.customFields,
   });
 }
 
@@ -444,6 +468,10 @@ async function apiCreateTask(req, res) {
       ? body.blockedBy.filter((id) => id !== '' && db.tasks.some((t) => t.id === id))
       : [],
     repeat: REPEATS.includes(body.repeat) ? body.repeat : '',
+    labels: Array.isArray(body.labels)
+      ? body.labels.filter((lid) => db.labels.some((l) => l.id === lid))
+      : [],
+    customValues: sanitizeCustomValues(body.customValues),
     createdAt: nowIso(),
     updatedAt: nowIso(),
   };
@@ -454,13 +482,40 @@ async function apiCreateTask(req, res) {
   json(res, 201, { task: publicTask(task, user) });
 }
 
-async function apiPatchTask(req, res, id) {
-  const user = requireUser(req);
-  const task = findTask(id);
-  if (task.deletedAt) throw new HttpError(410, 'task in trash');
+// Приведение значений кастомных полей: оставляем только известные поля,
+// приводим тип. Пустое/некорректное значение просто не попадает в результат.
+function sanitizeCustomValues(raw) {
+  const out = {};
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) return out;
+  for (const f of db.customFields) {
+    // ключ может быть как id поля, так и его именем (удобнее для MCP/ручных вызовов)
+    let v;
+    if (f.id in raw) {
+      v = raw[f.id];
+    } else {
+      const key = Object.keys(raw).find((k) => k.toLowerCase() === f.name.toLowerCase());
+      if (key === undefined) continue;
+      v = raw[key];
+    }
+    if (f.type === 'number') {
+      const n = Number(v);
+      if (v !== '' && v !== null && v !== undefined && Number.isFinite(n)) out[f.id] = n;
+    } else if (f.type === 'checkbox') {
+      out[f.id] = !!v;
+    } else if (f.type === 'date') {
+      const s = String(v);
+      if (/^\d{4}-\d{2}-\d{2}$/.test(s)) out[f.id] = s;
+    } else {
+      out[f.id] = String(v).slice(0, 500);
+    }
+  }
+  return out;
+}
+
+// Ядро патча задачи: меняет поля по body, пишет лог, сохраняет, возвращает
+// {changes, spawned}. Используется и HTTP-обработчиком, и MCP-инструментами.
+function patchTaskCore(task, body, user) {
   const isAdmin = user.role === 'admin';
-  if (!isAdmin && !taskVisibleFor(task, user)) throw new HttpError(403, 'task not visible to you');
-  const body = await readJson(req);
 
   // a task with open blockers cannot be CLOSED — refuse only an actual move to done
   if (
@@ -566,11 +621,26 @@ async function apiPatchTask(req, res, id) {
       task.repeat = rep;
     }
   }
+  if (isAdmin && Array.isArray(body.labels)) {
+    const next = body.labels.filter((lid) => db.labels.some((l) => l.id === lid));
+    if (JSON.stringify(next) !== JSON.stringify(task.labels || [])) {
+      const names = next.map((lid) => {
+        const l = db.labels.find((x) => x.id === lid);
+        return l ? l.name : lid;
+      });
+      changes.push('метки: ' + (names.length ? names.join(', ') : 'сняты'));
+    }
+    task.labels = next;
+  }
+  if (isAdmin && body.customValues && typeof body.customValues === 'object' && !Array.isArray(body.customValues)) {
+    const next = sanitizeCustomValues(body.customValues);
+    if (JSON.stringify(next) !== JSON.stringify(task.customValues || {})) changes.push('поля задачи изменены');
+    task.customValues = next;
+  }
 
   task.updatedAt = nowIso();
   for (const c of changes) logTask(task, user.login, c);
   saveDb();
-  audit('task_update', user.login, { id: task.id, fields: Object.keys(body) });
 
   // recurring: closing a repeating task spawns its next occurrence in backlog
   let spawned = null;
@@ -582,6 +652,20 @@ async function apiPatchTask(req, res, id) {
       audit('task_create', user.login, { id: spawned.id, title: spawned.title, recurring: true });
     }
   }
+
+  return { changes, spawned };
+}
+
+async function apiPatchTask(req, res, id) {
+  const user = requireUser(req);
+  const task = findTask(id);
+  if (task.deletedAt) throw new HttpError(410, 'task in trash');
+  const isAdmin = user.role === 'admin';
+  if (!isAdmin && !taskVisibleFor(task, user)) throw new HttpError(403, 'task not visible to you');
+  const body = await readJson(req);
+
+  const { spawned } = patchTaskCore(task, body, user);
+  audit('task_update', user.login, { id: task.id, fields: Object.keys(body) });
 
   json(res, 200, { task: publicTask(task, user), spawned: spawned ? publicTask(spawned, user) : null });
 }
@@ -971,6 +1055,499 @@ function apiActivity(req, res, url) {
   json(res, 200, { items });
 }
 
+// ---------- метки (labels) ----------
+
+const LABEL_COLORS = ['#6e8bff', '#4dd4ac', '#ffb547', '#ff5c7a', '#c4b5fd', '#38bdf8', '#f472b6', '#94a3b8'];
+
+function apiListLabels(req, res) {
+  requireUser(req);
+  json(res, 200, { labels: db.labels });
+}
+
+async function apiCreateLabel(req, res) {
+  const user = requireAdmin(req);
+  const body = await readJson(req);
+  const name = String(body.name || '').trim().slice(0, 40);
+  if (!name) throw new HttpError(400, 'название метки обязательно');
+  if (db.labels.some((l) => l.name.toLowerCase() === name.toLowerCase())) {
+    throw new HttpError(409, 'метка с таким названием уже есть');
+  }
+  const color = LABEL_COLORS.includes(body.color) ? body.color : LABEL_COLORS[0];
+  const label = { id: 'l' + crypto.randomBytes(4).toString('hex'), name, color, createdAt: nowIso() };
+  db.labels.push(label);
+  saveDb();
+  audit('label_create', user.login, { name });
+  json(res, 201, { label });
+}
+
+async function apiPatchLabel(req, res, id) {
+  const user = requireAdmin(req);
+  const label = db.labels.find((l) => l.id === id);
+  if (!label) throw new HttpError(404, 'метка не найдена');
+  const body = await readJson(req);
+  const name = String(body.name || '').trim().slice(0, 40);
+  if (name) label.name = name;
+  if (LABEL_COLORS.includes(body.color)) label.color = body.color;
+  saveDb();
+  audit('label_update', user.login, { name: label.name });
+  json(res, 200, { label });
+}
+
+function apiDeleteLabel(req, res, id) {
+  const user = requireAdmin(req);
+  const label = db.labels.find((l) => l.id === id);
+  if (!label) throw new HttpError(404, 'метка не найдена');
+  db.labels = db.labels.filter((l) => l.id !== id);
+  for (const t of db.tasks) {
+    if (Array.isArray(t.labels) && t.labels.includes(id)) {
+      t.labels = t.labels.filter((x) => x !== id);
+    }
+  }
+  saveDb();
+  audit('label_delete', user.login, { name: label.name });
+  json(res, 200, { ok: true });
+}
+
+// ---------- кастомные поля (custom fields) ----------
+
+const FIELD_TYPES = ['text', 'number', 'date', 'checkbox'];
+const FIELD_TYPE_TITLES = { text: 'текст', number: 'число', date: 'дата', checkbox: 'галочка' };
+
+function apiListFields(req, res) {
+  requireUser(req);
+  json(res, 200, { fields: db.customFields });
+}
+
+async function apiCreateField(req, res) {
+  const user = requireAdmin(req);
+  const body = await readJson(req);
+  const name = String(body.name || '').trim().slice(0, 40);
+  if (!name) throw new HttpError(400, 'название поля обязательно');
+  if (db.customFields.some((f) => f.name.toLowerCase() === name.toLowerCase())) {
+    throw new HttpError(409, 'поле с таким названием уже есть');
+  }
+  const type = FIELD_TYPES.includes(body.type) ? body.type : 'text';
+  const field = { id: 'f' + crypto.randomBytes(4).toString('hex'), name, type, createdAt: nowIso() };
+  db.customFields.push(field);
+  saveDb();
+  audit('field_create', user.login, { name, type });
+  json(res, 201, { field });
+}
+
+async function apiPatchField(req, res, id) {
+  const user = requireAdmin(req);
+  const field = db.customFields.find((f) => f.id === id);
+  if (!field) throw new HttpError(404, 'поле не найдено');
+  const body = await readJson(req);
+  const name = String(body.name || '').trim().slice(0, 40);
+  if (name) field.name = name;
+  // тип менять нельзя: старые значения под ним уже лежат
+  saveDb();
+  audit('field_update', user.login, { name: field.name });
+  json(res, 200, { field });
+}
+
+function apiDeleteField(req, res, id) {
+  const user = requireAdmin(req);
+  const field = db.customFields.find((f) => f.id === id);
+  if (!field) throw new HttpError(404, 'поле не найдено');
+  db.customFields = db.customFields.filter((f) => f.id !== id);
+  for (const t of db.tasks) {
+    if (t.customValues && id in t.customValues) {
+      delete t.customValues[id];
+    }
+  }
+  saveDb();
+  audit('field_delete', user.login, { name: field.name });
+  json(res, 200, { ok: true });
+}
+
+// ---------- API-токены ----------
+
+function publicToken(t) {
+  const owner = db.users.find((u) => u.id === t.userId);
+  return {
+    id: t.id,
+    name: t.name,
+    prefix: t.prefix,
+    owner: owner ? owner.login : '?',
+    createdAt: t.createdAt,
+    lastUsedAt: t.lastUsedAt || null,
+  };
+}
+
+function apiListTokens(req, res) {
+  requireAdmin(req);
+  json(res, 200, { tokens: (db.tokens || []).map(publicToken) });
+}
+
+async function apiCreateToken(req, res) {
+  const user = requireAdmin(req);
+  const body = await readJson(req);
+  const name = String(body.name || '').trim().slice(0, 60) || 'без имени';
+  const secret = 'kb_' + crypto.randomBytes(24).toString('hex');
+  const token = {
+    id: 'tk' + crypto.randomBytes(4).toString('hex'),
+    name,
+    prefix: secret.slice(0, 11),
+    hash: crypto.createHash('sha256').update(secret).digest('hex'),
+    userId: user.id,
+    createdAt: nowIso(),
+    lastUsedAt: null,
+  };
+  if (!Array.isArray(db.tokens)) db.tokens = [];
+  db.tokens.push(token);
+  saveDb();
+  audit('token_create', user.login, { name });
+  // секрет отдаётся один раз и нигде не хранится в открытом виде
+  json(res, 201, { token: publicToken(token), secret });
+}
+
+function apiDeleteToken(req, res, id) {
+  const user = requireAdmin(req);
+  const token = (db.tokens || []).find((t) => t.id === id);
+  if (!token) throw new HttpError(404, 'токен не найден');
+  db.tokens = db.tokens.filter((t) => t.id !== id);
+  saveDb();
+  audit('token_delete', user.login, { name: token.name });
+  json(res, 200, { ok: true });
+}
+
+// ---------- MCP-сервер (JSON-RPC поверх POST /mcp, по образцу board-planner) ----------
+// Токен обязателен: Authorization: Bearer kb_... — права = права создателя токена.
+// Инструменты отвечают текстом (content[].text), ошибки инструмента — isError.
+
+const MCP_TOOLS = [
+  {
+    name: 'list_tasks',
+    description: 'Список задач доски с фильтрами (колонка, приоритет, метка, текст).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        column: { type: 'string', description: 'backlog | work | review | done' },
+        priority: { type: 'string', description: 'high | medium | low' },
+        label: { type: 'string', description: 'имя метки' },
+        query: { type: 'string', description: 'подстрока заголовка/описания' },
+        limit: { type: 'number', description: 'максимум строк, по умолчанию 50' },
+      },
+    },
+  },
+  {
+    name: 'get_task',
+    description: 'Полные данные задачи по её номеру (№) или id.',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string', description: 'номер №N или id задачи' } }, required: ['ref'] },
+  },
+  {
+    name: 'create_task',
+    description: 'Создать задачу.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string' },
+        desc: { type: 'string' },
+        column: { type: 'string', description: 'по умолчанию backlog' },
+        priority: { type: 'string' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'имена меток' },
+      },
+      required: ['title'],
+    },
+  },
+  {
+    name: 'update_task',
+    description: 'Изменить задачу: заголовок, описание, колонку, приоритет, метки, чек-лист, блокировки, повтор, кастомные поля.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        ref: { type: 'string' },
+        title: { type: 'string' },
+        desc: { type: 'string' },
+        column: { type: 'string' },
+        priority: { type: 'string' },
+        labels: { type: 'array', items: { type: 'string' }, description: 'имена меток' },
+        comment: { type: 'string', description: 'добавить комментарий' },
+        customValues: { type: 'object', description: 'значения кастомных полей по имени поля' },
+      },
+      required: ['ref'],
+    },
+  },
+  {
+    name: 'add_comment',
+    description: 'Добавить комментарий к задаче.',
+    inputSchema: { type: 'object', properties: { ref: { type: 'string' }, text: { type: 'string' } }, required: ['ref', 'text'] },
+  },
+  {
+    name: 'list_labels',
+    description: 'Список меток доски.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+  {
+    name: 'board_summary',
+    description: 'Сводка по доске: счётчики колонок, высокий приоритет, зависшие, метки.',
+    inputSchema: { type: 'object', properties: {} },
+  },
+];
+
+// находит задачу по №N (seq) или по id
+function mcpFindTask(ref) {
+  const r = String(ref || '').trim();
+  if (/^\d+$/.test(r)) {
+    const bySeq = db.tasks.find((t) => t.seq === Number(r) && !t.deletedAt);
+    if (bySeq) return bySeq;
+  }
+  const byId = db.tasks.find((t) => t.id === r && !t.deletedAt);
+  if (byId) return byId;
+  throw new Error('Задача не найдена: ' + r);
+}
+
+// имя -> id метки (несуществующие метки молча отбрасываем)
+function mcpLabelIds(names) {
+  if (!Array.isArray(names)) return undefined;
+  return names
+    .map((n) => {
+      const l = db.labels.find((x) => x.name.toLowerCase() === String(n).toLowerCase());
+      return l ? l.id : null;
+    })
+    .filter(Boolean);
+}
+
+function mcpTaskLine(t) {
+  const labels = (t.labels || [])
+    .map((id) => {
+      const l = db.labels.find((x) => x.id === id);
+      return l ? l.name : null;
+    })
+    .filter(Boolean);
+  return (
+    '№' + (t.seq != null ? t.seq : '?') + ' [' + (COLUMN_TITLES_RU[t.column] || t.column) + '] ' +
+    t.title + ' (приоритет: ' + t.priority + (labels.length ? ', метки: ' + labels.join(', ') : '') + ')'
+  );
+}
+
+async function mcpDispatch(user, name, args) {
+  const isAdmin = user.role === 'admin';
+  const a = args || {};
+
+  if (name === 'list_tasks') {
+    let tasks = db.tasks.filter((t) => !t.deletedAt && taskVisibleFor(t, user));
+    if (a.column && COLUMNS.includes(a.column)) tasks = tasks.filter((t) => t.column === a.column);
+    if (a.priority && PRIORITIES.includes(a.priority)) tasks = tasks.filter((t) => t.priority === a.priority);
+    if (a.label) {
+      const l = db.labels.find((x) => x.name.toLowerCase() === String(a.label).toLowerCase());
+      tasks = l ? tasks.filter((t) => (t.labels || []).includes(l.id)) : [];
+    }
+    if (a.query) {
+      const q = String(a.query).toLowerCase();
+      tasks = tasks.filter((t) => t.title.toLowerCase().includes(q) || (t.desc || '').toLowerCase().includes(q));
+    }
+    const limit = Math.min(Number(a.limit) || 50, 200);
+    const shown = tasks.slice(0, limit);
+    if (!shown.length) return { text: 'Задач не найдено.' };
+    return { text: 'Найдено ' + tasks.length + ' (показано ' + shown.length + '):\n' + shown.map(mcpTaskLine).join('\n') };
+  }
+
+  if (name === 'get_task') {
+    const t = mcpFindTask(a.ref);
+    if (!taskVisibleFor(t, user)) throw new Error('Задача скрыта от вас');
+    const lines = [
+      '№' + t.seq + ' — ' + t.title,
+      'Колонка: ' + (COLUMN_TITLES_RU[t.column] || t.column) + ', приоритет: ' + t.priority,
+      'Создана: ' + t.createdAt + ', изменена: ' + t.updatedAt,
+    ];
+    if (t.desc) lines.push('Описание: ' + t.desc);
+    const labels = (t.labels || []).map((id) => (db.labels.find((l) => l.id === id) || {}).name).filter(Boolean);
+    if (labels.length) lines.push('Метки: ' + labels.join(', '));
+    if (t.assignees.length) {
+      lines.push('Исполнители: ' + t.assignees.map((id) => (db.users.find((u) => u.id === id) || {}).login || id).join(', '));
+    }
+    if ((t.checklist || []).length) {
+      lines.push('Чек-лист: ' + t.checklist.map((c) => (c.done ? '[x] ' : '[ ] ') + c.text).join('; '));
+    }
+    if (Object.keys(t.customValues || {}).length) {
+      lines.push('Поля: ' + Object.entries(t.customValues).map(([k, v]) => k + '=' + v).join(', '));
+    }
+    if (t.comments && t.comments.length) {
+      lines.push('Комментарии (' + t.comments.length + '):');
+      for (const c of t.comments.slice(-5)) lines.push('  ' + c.author + ': ' + c.text);
+    }
+    return { text: lines.join('\n') };
+  }
+
+  if (name === 'create_task') {
+    if (!isAdmin) throw new Error('Создавать задачи может только админ');
+    const column = COLUMNS.includes(a.column) ? a.column : 'backlog';
+    const title = String(a.title || '').trim().slice(0, 200);
+    if (!title) throw new Error('Заголовок обязателен');
+    const task = {
+      id: 't' + crypto.randomBytes(6).toString('hex'),
+      seq: (db.seq = (typeof db.seq === 'number' ? db.seq : 0) + 1),
+      title,
+      desc: String(a.desc || '').slice(0, 5000),
+      column,
+      order: db.tasks.filter((t) => t.column === column).length,
+      priority: PRIORITIES.includes(a.priority) ? a.priority : 'medium',
+      assignees: [],
+      history: [],
+      visibility: {},
+      comments: [],
+      log: [],
+      checklist: [],
+      blockedBy: [],
+      repeat: '',
+      labels: mcpLabelIds(a.labels) || [],
+      customValues: {},
+      createdAt: nowIso(),
+      updatedAt: nowIso(),
+    };
+    logTask(task, user.login, 'создана задача (MCP)');
+    db.tasks.push(task);
+    saveDb();
+    audit('task_create', user.login, { id: task.id, title: task.title, via: 'mcp' });
+    return { text: 'Создана задача №' + task.seq + ': ' + task.title };
+  }
+
+  if (name === 'update_task') {
+    const t = mcpFindTask(a.ref);
+    if (!taskVisibleFor(t, user)) throw new Error('Задача скрыта от вас');
+    const body = {};
+    if (typeof a.title === 'string') body.title = a.title;
+    if (typeof a.desc === 'string') body.desc = a.desc;
+    if (typeof a.column === 'string') body.column = a.column;
+    if (typeof a.priority === 'string') body.priority = a.priority;
+    if (a.labels !== undefined) body.labels = mcpLabelIds(a.labels) || [];
+    if (a.customValues && typeof a.customValues === 'object') {
+      // клиент присылает значения по ИМЕНИ поля — превращаем в id
+      const byName = {};
+      for (const [k, v] of Object.entries(a.customValues)) {
+        const f = db.customFields.find((x) => x.name.toLowerCase() === k.toLowerCase() || x.id === k);
+        if (f) byName[f.id] = v;
+      }
+      body.customValues = byName;
+    }
+    const { spawned } = patchTaskCore(t, body, user);
+    if (typeof a.comment === 'string' && a.comment.trim()) {
+      if (!Array.isArray(t.comments)) t.comments = [];
+      t.comments.push({
+        id: 'c' + crypto.randomBytes(5).toString('hex'),
+        author: user.login,
+        authorId: user.id,
+        text: a.comment.trim().slice(0, 4000),
+        at: nowIso(),
+      });
+      logTask(t, user.login, 'добавлен комментарий (MCP)');
+      t.updatedAt = nowIso();
+      saveDb();
+    }
+    audit('task_update', user.login, { id: t.id, fields: Object.keys(body), via: 'mcp' });
+    let out = 'Обновлена задача №' + t.seq + ': ' + t.title;
+    if (spawned) out += '\nСоздан повтор: №' + spawned.seq;
+    return { text: out };
+  }
+
+  if (name === 'add_comment') {
+    const t = mcpFindTask(a.ref);
+    if (!taskVisibleFor(t, user)) throw new Error('Задача скрыта от вас');
+    const text = String(a.text || '').trim().slice(0, 4000);
+    if (!text) throw new Error('Текст комментария пуст');
+    if (!Array.isArray(t.comments)) t.comments = [];
+    t.comments.push({
+      id: 'c' + crypto.randomBytes(5).toString('hex'),
+      author: user.login,
+      authorId: user.id,
+      text,
+      at: nowIso(),
+    });
+    logTask(t, user.login, 'добавлен комментарий (MCP)');
+    t.updatedAt = nowIso();
+    saveDb();
+    audit('comment_add', user.login, { task: t.id, via: 'mcp' });
+    return { text: 'Комментарий добавлен к №' + t.seq };
+  }
+
+  if (name === 'list_labels') {
+    if (!db.labels.length) return { text: 'Меток нет.' };
+    return { text: db.labels.map((l) => l.name + ' (' + l.color + ')').join('\n') };
+  }
+
+  if (name === 'board_summary') {
+    const alive = db.tasks.filter((t) => !t.deletedAt);
+    const lines = ['Всего задач: ' + alive.length];
+    for (const c of COLUMNS) {
+      lines.push('  ' + (COLUMN_TITLES_RU[c] || c) + ': ' + alive.filter((t) => t.column === c).length);
+    }
+    lines.push('Высокий приоритет: ' + alive.filter((t) => t.priority === 'high').length);
+    const stuck = alive.filter(
+      (t) => (t.column === 'work' || t.column === 'review') &&
+        Date.now() - Date.parse(t.updatedAt || t.createdAt || 0) > 7 * 24 * 3600 * 1000
+    );
+    lines.push('Зависшие (>7 дней без изменений): ' + stuck.length);
+    for (const l of db.labels) {
+      lines.push('  метка «' + l.name + '»: ' + alive.filter((t) => (t.labels || []).includes(l.id)).length);
+    }
+    return { text: lines.join('\n') };
+  }
+
+  throw new Error('Неизвестный инструмент: ' + name);
+}
+
+async function apiMcp(req, res) {
+  // токен обязателен — сессионные куки не принимаем, чтобы MCP жил своим секретом
+  const auth = req.headers.authorization;
+  if (!auth || !/^Bearer\s+/i.test(auth)) {
+    json(res, 401, { error: 'Требуется Authorization: Bearer <токен>' });
+    return;
+  }
+  const user = currentUser(req);
+  if (!user) {
+    json(res, 401, { error: 'Токен недействителен' });
+    return;
+  }
+  const body = await readJson(req, 1e6);
+  const id = body && body.id !== undefined ? body.id : null;
+  const method = String((body && body.method) || '');
+
+  // уведомления (без id) — по спецификации не требуют ответа
+  if (id === null && method.startsWith('notifications/')) {
+    res.writeHead(202, { 'Content-Type': 'application/json' });
+    res.end();
+    return;
+  }
+
+  const ok = (result) => json(res, 200, { jsonrpc: '2.0', id, result });
+  const fail = (code, message) => json(res, 200, { jsonrpc: '2.0', id, error: { code, message } });
+
+  try {
+    if (method === 'initialize') {
+      ok({
+        protocolVersion: String((body.params && body.params.protocolVersion) || '2025-06-18'),
+        capabilities: { tools: {} },
+        serverInfo: { name: 'kanban-mcp', version: '1.0.0' },
+      });
+      return;
+    }
+    if (method === 'ping') {
+      ok({});
+      return;
+    }
+    if (method === 'tools/list') {
+      ok({ tools: MCP_TOOLS });
+      return;
+    }
+    if (method === 'tools/call') {
+      const params = body.params || {};
+      try {
+        const result = await mcpDispatch(user, String(params.name || ''), params.arguments || {});
+        ok({ content: [{ type: 'text', text: result.text }], isError: false });
+      } catch (err) {
+        ok({ content: [{ type: 'text', text: err.message || String(err) }], isError: true });
+      }
+      return;
+    }
+    fail(-32601, 'Метод не найден: ' + method);
+  } catch (err) {
+    fail(-32603, err.message || 'internal error');
+  }
+}
+
 // ---------- static ----------
 
 const MIME = {
@@ -1015,6 +1592,9 @@ async function handle(req, res) {
   const p = url.pathname;
   const method = req.method;
 
+  // MCP живёт вне /api/ — путь ровно /mcp (JSON-RPC поверх POST)
+  if (p === '/mcp' && method === 'POST') return apiMcp(req, res);
+
   if (p.startsWith('/api/')) {
     if (method === 'POST' && p === '/api/login') return apiLogin(req, res, req.socket.remoteAddress || '?');
     if (method === 'POST' && p === '/api/logout') return apiLogout(req, res);
@@ -1027,6 +1607,27 @@ async function handle(req, res) {
     if (method === 'GET' && p === '/api/activity') return apiActivity(req, res, url);
     if (method === 'GET' && p === '/api/presence') return apiPresenceList(req, res);
     if (method === 'POST' && p === '/api/presence') return apiPresenceHeartbeat(req, res);
+
+    // метки
+    if (method === 'GET' && p === '/api/labels') return apiListLabels(req, res);
+    if (method === 'POST' && p === '/api/labels') return apiCreateLabel(req, res);
+    // кастомные поля
+    if (method === 'GET' && p === '/api/fields') return apiListFields(req, res);
+    if (method === 'POST' && p === '/api/fields') return apiCreateField(req, res);
+    // API-токены
+    if (method === 'GET' && p === '/api/tokens') return apiListTokens(req, res);
+    if (method === 'POST' && p === '/api/tokens') return apiCreateToken(req, res);
+
+    let lm = p.match(/^\/api\/labels\/([a-z0-9]+)$/);
+    if (lm && method === 'PATCH') return apiPatchLabel(req, res, lm[1]);
+    if (lm && method === 'DELETE') return apiDeleteLabel(req, res, lm[1]);
+
+    let fm = p.match(/^\/api\/fields\/([a-z0-9]+)$/);
+    if (fm && method === 'PATCH') return apiPatchField(req, res, fm[1]);
+    if (fm && method === 'DELETE') return apiDeleteField(req, res, fm[1]);
+
+    let tm = p.match(/^\/api\/tokens\/([a-z0-9]+)$/);
+    if (tm && method === 'DELETE') return apiDeleteToken(req, res, tm[1]);
 
     let am = p.match(/^\/api\/tasks\/([a-z0-9]+)\/attachments$/);
     if (am && method === 'POST') return apiAddAttachment(req, res, am[1]);
