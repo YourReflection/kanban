@@ -4,6 +4,14 @@
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <title>Канбан</title>
+<script>
+// apply saved theme before first paint to avoid a flash of the wrong theme
+try {
+  document.documentElement.dataset.theme = localStorage.getItem('kb-theme') || 'dark';
+} catch (e) {
+  document.documentElement.dataset.theme = 'dark';
+}
+</script>
 <link rel="stylesheet" href="/vendor/pico.min.css">
 <link rel="stylesheet" href="/style.css">
 </head>
@@ -30,16 +38,23 @@
   <header class="topbar">
     <div class="brand">Канбан</div>
     <div class="topbar-right">
+      <button id="btn-search" class="btn search-btn" title="Поиск задач и команд (Ctrl+K)">
+        <span class="search-ico">⌕</span>
+        <span>Поиск…</span>
+        <kbd>Ctrl K</kbd>
+      </button>
       <span id="me-label" class="muted"></span>
       <button id="btn-report" class="btn" hidden>Отчёт</button>
       <button id="btn-trash" class="btn" hidden>Корзина</button>
       <button id="btn-users" class="btn" hidden>Пользователи</button>
+      <button id="btn-theme" class="btn theme-btn" title="Сменить тему">◐</button>
       <button id="btn-logout" class="btn">Выйти</button>
     </div>
   </header>
 
   <div class="toolbar">
     <button id="btn-new-task" class="btn primary" hidden>+ Задача</button>
+    <button id="prio-pill" class="prio-pill" hidden title="Показать только высокий приоритет"></button>
     <label class="filter-user" id="filter-user-wrap" hidden>
       <span class="muted small">Пользователь:</span>
       <select id="filter-user"></select>
@@ -52,6 +67,8 @@
 
 <!-- MODAL ROOT -->
 <div id="modal-root"></div>
+<!-- COMMAND PALETTE ROOT -->
+<div id="palette-root"></div>
 
 <script src="/vendor/Sortable.min.js"></script>
 <script src="/app.js"></script>

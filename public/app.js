@@ -14,6 +14,8 @@ let sortables = [];
 let lastDragAt = 0;
 let pasteHandler = null;
 let filterUserId = '';
+let filterPriority = '';
+let paletteOpen = false;
 
 const $ = (s) => document.querySelector(s);
 
@@ -77,9 +79,10 @@ function render() {
   $('#btn-trash').hidden = !admin;
   $('#btn-new-task').hidden = !admin;
   renderUserFilter(admin);
+  renderPrioPill();
   $('#board-hint').textContent = admin
-    ? 'Клик по карточке — назначение и видимость.'
-    : 'Видны только задачи, где ты был или есть назначен.';
+    ? 'Клик по карточке — назначение и видимость. Ctrl+K — поиск.'
+    : 'Видны только задачи, где ты был или есть назначен. Ctrl+K — поиск.';
   renderBoard();
 }
 
@@ -103,9 +106,31 @@ function renderUserFilter(admin) {
 }
 
 function taskMatchesUserFilter(t) {
+  if (filterPriority && t.priority !== filterPriority) return false;
   if (!filterUserId) return true;
   if (t.assignees.includes(filterUserId)) return true;
   return (t.history || []).some((h) => h.userId === filterUserId);
+}
+
+function pluralHigh(n) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return 'высокая';
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'высокие';
+  return 'высоких';
+}
+
+function renderPrioPill() {
+  const pill = $('#prio-pill');
+  const n = state.tasks.filter((t) => t.priority === 'high').length;
+  if (!n) {
+    pill.hidden = true;
+    filterPriority = '';
+    return;
+  }
+  pill.hidden = false;
+  pill.textContent = '⚡ ' + n + ' ' + pluralHigh(n);
+  pill.classList.toggle('on', filterPriority === 'high');
 }
 
 function renderBoard() {
@@ -266,7 +291,16 @@ function closeModal() {
 }
 
 document.addEventListener('keydown', (e) => {
-  if (e.key === 'Escape') closeModal();
+  if ((e.ctrlKey || e.metaKey) && (e.key === 'k' || e.key === 'K' || e.code === 'KeyK')) {
+    e.preventDefault();
+    if (paletteOpen) closePalette();
+    else openPalette();
+    return;
+  }
+  if (e.key === 'Escape') {
+    if (paletteOpen) closePalette();
+    else closeModal();
+  }
 });
 
 // ---------- attachments ----------
@@ -572,6 +606,7 @@ function openNewTaskModal() {
   const body =
     '<label>Заголовок <input id="nt-title" required></label>' +
     '<label>Описание <textarea id="nt-desc" rows="4"></textarea></label>' +
+    '<div class="triage" id="nt-triage"></div>' +
     '<label>Колонка <select id="nt-column">' + columnOptions + '</select></label>' +
     '<label>Приоритет <select id="nt-priority">' +
     '<option value="medium" selected>Средний</option>' +
@@ -603,6 +638,7 @@ function openNewTaskModal() {
     },
     { label: 'Отмена', class: 'btn', onClick: closeModal },
   ]);
+  wireTriage();
 }
 
 // ---------- users modal ----------
@@ -778,6 +814,299 @@ function openReportModal() {
   });
 }
 
+// ---------- theme ----------
+
+function currentTheme() {
+  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+}
+
+function applyTheme(t) {
+  document.documentElement.dataset.theme = t;
+  try {
+    localStorage.setItem('kb-theme', t);
+  } catch (e) {
+    /* private mode */
+  }
+}
+
+// ---------- command palette (Ctrl+K) ----------
+
+function openPalette() {
+  if (paletteOpen) return;
+  paletteOpen = true;
+  const root = $('#palette-root');
+  root.innerHTML =
+    '<div class="palette-backdrop"><div class="palette" role="dialog">' +
+    '<div class="palette-input-row">' +
+    '<span class="palette-ico">⌕</span>' +
+    '<input id="palette-q" placeholder="Искать задачи или ввести команду…" autocomplete="off">' +
+    '<kbd>Esc</kbd>' +
+    '</div>' +
+    '<ul class="palette-list" id="palette-list"></ul>' +
+    '</div></div>';
+
+  const input = $('#palette-q');
+  let active = 0;
+  let items = [];
+
+  const commands = [
+    { label: 'Новая задача', hint: 'админ', run: () => openNewTaskModal(), adminOnly: true },
+    { label: 'Отчёт за период', run: () => openReportModal(), adminOnly: true },
+    { label: 'Корзина', run: () => openTrashModal(), adminOnly: true },
+    { label: 'Пользователи', run: () => openUsersModal(), adminOnly: true },
+    {
+      label: currentTheme() === 'dark' ? 'Светлая тема' : 'Тёмная тема',
+      run: () => applyTheme(currentTheme() === 'dark' ? 'light' : 'dark'),
+    },
+    {
+      label: 'Сбросить фильтры',
+      run: () => {
+        filterUserId = '';
+        filterPriority = '';
+        render();
+      },
+    },
+    { label: 'Выйти', run: () => api('POST', '/api/logout').then(showLogin) },
+  ];
+
+  // simple relevance: substring in title beats substring in desc; №N matches by seq
+  function searchTasks(q) {
+    const query = q.trim().toLowerCase();
+    if (query.length < 2) return [];
+    const numMatch = query.match(/#?(\d{1,6})$/);
+    const out = [];
+    for (const t of state.tasks) {
+      const title = t.title.toLowerCase();
+      const desc = (t.desc || '').toLowerCase();
+      let score = 0;
+      if (numMatch && String(t.seq) === numMatch[1]) score = 1;
+      if (!score && title.startsWith(query)) score = 0.95;
+      if (!score && title.includes(query)) score = 0.8;
+      if (!score && desc.includes(query)) score = 0.5;
+      if (!score) {
+        // word-level match for multi-word queries
+        const words = query.split(/\s+/).filter((w) => w.length >= 3);
+        if (words.length) {
+          const hit = words.filter((w) => title.includes(w) || desc.includes(w)).length;
+          if (hit) score = 0.35 + (0.4 * hit) / words.length;
+        }
+      }
+      if (score) out.push({ task: t, score });
+    }
+    return out.sort((a, b) => b.score - a.score).slice(0, 8);
+  }
+
+  function renderList() {
+    const q = input.value;
+    const hits = searchTasks(q);
+    const query = q.trim().toLowerCase();
+    const cmds = commands.filter((c) => !c.adminOnly || state.me.role === 'admin')
+      .filter((c) => !query || c.label.toLowerCase().includes(query));
+
+    items = [
+      ...hits.map((h) => ({ kind: 'task', task: h.task, score: h.score })),
+      ...cmds.map((c) => ({ kind: 'cmd', cmd: c })),
+    ];
+    if (active >= items.length) active = Math.max(0, items.length - 1);
+
+    const list = $('#palette-list');
+    if (!items.length) {
+      list.innerHTML = '<li class="palette-empty">Ничего не найдено.</li>';
+      return;
+    }
+    let html = '';
+    let section = '';
+    items.forEach((it, i) => {
+      const head = it.kind === 'task' ? 'Задачи' : 'Команды';
+      if (head !== section) {
+        section = head;
+        html += '<li class="palette-group">' + head + '</li>';
+      }
+      if (it.kind === 'task') {
+        const t = it.task;
+        const pri = PRIORITIES.includes(t.priority) ? t.priority : 'medium';
+        html +=
+          '<li><button class="palette-item' + (i === active ? ' active' : '') + '" data-i="' + i + '">' +
+          '<span class="pi-dot col-' + esc(t.column) + '"></span>' +
+          '<span class="pi-seq">№' + (t.seq != null ? t.seq : '—') + '</span>' +
+          '<span class="pi-title">' + esc(t.title) + '</span>' +
+          '<span class="pi-meta">' + esc(COLUMN_TITLES[t.column] || t.column) +
+          (pri === 'high' ? ' · ⚡' : '') + '</span>' +
+          (it.score < 1 ? '<span class="pi-match">' + Math.round(it.score * 100) + '%</span>' : '') +
+          '</button></li>';
+      } else {
+        html +=
+          '<li><button class="palette-item' + (i === active ? ' active' : '') + '" data-i="' + i + '">' +
+          '<span class="pi-title">' + esc(it.cmd.label) + '</span>' +
+          (it.cmd.hint ? '<kbd>' + esc(it.cmd.hint) + '</kbd>' : '') +
+          '</button></li>';
+      }
+    });
+    list.innerHTML = html;
+    list.querySelectorAll('.palette-item').forEach((btn) => {
+      btn.addEventListener('click', () => runItem(Number(btn.dataset.i)));
+    });
+  }
+
+  function runItem(i) {
+    const it = items[i];
+    if (!it) return;
+    closePalette();
+    if (it.kind === 'task') openTaskModal(it.task.id);
+    else it.cmd.run();
+  }
+
+  input.addEventListener('input', () => {
+    active = 0;
+    renderList();
+  });
+  input.addEventListener('keydown', (e) => {
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      active = Math.min(items.length - 1, active + 1);
+      renderList();
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      active = Math.max(0, active - 1);
+      renderList();
+    } else if (e.key === 'Enter') {
+      e.preventDefault();
+      runItem(active);
+    }
+  });
+  root.querySelector('.palette-backdrop').addEventListener('mousedown', (e) => {
+    if (e.target.classList.contains('palette-backdrop')) closePalette();
+  });
+
+  renderList();
+  input.focus();
+}
+
+function closePalette() {
+  if (!paletteOpen) return;
+  paletteOpen = false;
+  $('#palette-root').innerHTML = '';
+}
+
+// ---------- triage while creating a task (client-side) ----------
+
+const TRIAGE_STOP = new Set([
+  'и','в','во','на','с','со','по','для','от','до','из','за','о','об','у','к','ко','не','нет','а','но','или',
+  'что','как','это','этот','та','то','ты','вы','мы','он','она','они','я','мне','мной','есть','бы','же','ли',
+  'the','a','an','of','to','in','on','for','is','are','and','or','not','with','it','this','that',
+]);
+
+function triageTokens(s) {
+  return String(s || '')
+    .toLowerCase()
+    .replace(/ё/g, 'е')
+    .split(/[^a-zа-я0-9]+/)
+    .filter((w) => w.length >= 3 && !TRIAGE_STOP.has(w));
+}
+
+const TRIAGE_RULES = [
+  { pri: 'high', words: ['срочно','горит','упал','упала','упали','не работает','недоступно','ошибка','сбой','сломал','сломана','пропал','пропали','недостача','битый','завис','блокирует','критично','потеря','потерян','не открывается','не печатает','не сканирует'], reason: 'в заголовке слова-маркеры сбоя или потери данных' },
+  { pri: 'low', words: ['документац','инструкц','подсказ','описать','стиль','оформлен','предложени','на будущее','желательно','стоит добавить','хорошо бы','мелоч','космет'], reason: 'похоже на задачу «на потом», а не на срочную' },
+];
+
+function suggestPriority(text) {
+  const t = String(text || '').toLowerCase().replace(/ё/g, 'е');
+  for (const rule of TRIAGE_RULES) {
+    const hit = rule.words.find((w) => t.includes(w));
+    if (hit) return { priority: rule.pri, reason: rule.reason + ' («' + hit + '»)' };
+  }
+  return null;
+}
+
+function findDuplicates(title, desc, limit) {
+  const words = triageTokens(title + ' ' + desc);
+  if (words.length < 2) return [];
+  const set = new Set(words);
+  const out = [];
+  for (const t of state.tasks) {
+    if (t.column === 'done') continue;
+    const other = new Set(triageTokens(t.title + ' ' + (t.desc || '')));
+    if (!other.size) continue;
+    let inter = 0;
+    for (const w of set) if (other.has(w)) inter++;
+    if (!inter) continue;
+    const sim = inter / Math.min(set.size, other.size);
+    if (sim >= 0.5) out.push({ task: t, sim });
+  }
+  return out.sort((a, b) => b.sim - a.sim).slice(0, limit || 3);
+}
+
+function wireTriage() {
+  const titleEl = $('#nt-title');
+  const descEl = $('#nt-desc');
+  const box = $('#nt-triage');
+  if (!titleEl || !box) return;
+
+  let timer = null;
+  const update = () => {
+    const title = titleEl.value.trim();
+    if (title.length < 4) {
+      box.innerHTML =
+        '<div class="triage-head"><span class="triage-dot"></span>Триаж</div>' +
+        '<div class="triage-idle">Начни вводить заголовок — предложу приоритет и покажу похожие задачи.</div>';
+      return;
+    }
+    box.innerHTML =
+      '<div class="triage-head"><span class="triage-dot on"></span>Триаж</div>' +
+      '<div class="triage-idle">Анализирую…</div>';
+    clearTimeout(timer);
+    timer = setTimeout(() => {
+      if (!document.body.contains(box)) return;
+      const sug = suggestPriority(title);
+      const dups = findDuplicates(title, descEl ? descEl.value : '', 3);
+      let html =
+        '<div class="triage-head"><span class="triage-dot ok"></span>Триаж</div>';
+      if (sug) {
+        const priLabel = sug.priority === 'high' ? 'Высокий' : 'Низкий';
+        html +=
+          '<div class="triage-suggest">Предлагаю приоритет: <b>' + priLabel + '</b>' +
+          '<span class="triage-reason">' + esc(sug.reason) + '</span>' +
+          '<button type="button" class="btn small triage-apply" data-pri="' + sug.priority + '">Применить</button>' +
+          '</div>';
+      } else {
+        html += '<div class="triage-suggest muted">Приоритет: оставляю как есть, маркеров срочности не нашёл.</div>';
+      }
+      if (dups.length) {
+        html += '<div class="triage-dups"><div class="triage-dups-title">⚠ Возможный дубликат</div>';
+        for (const d of dups) {
+          html +=
+            '<button type="button" class="dup" data-id="' + esc(d.task.id) + '">' +
+            '<span class="dup-seq">№' + (d.task.seq != null ? d.task.seq : '—') + '</span> ' +
+            esc(d.task.title) +
+            '<span class="dup-bar"><i style="width:' + Math.round(d.sim * 100) + '%"></i></span>' +
+            '<span class="dup-pct">' + Math.round(d.sim * 100) + '% похоже · ' +
+            esc(COLUMN_TITLES[d.task.column] || d.task.column) + '</span>' +
+            '</button>';
+        }
+        html += '</div>';
+      }
+      box.innerHTML = html;
+      const applyBtn = box.querySelector('.triage-apply');
+      if (applyBtn) {
+        applyBtn.addEventListener('click', () => {
+          const sel = $('#nt-priority');
+          if (sel) sel.value = applyBtn.dataset.pri;
+        });
+      }
+      box.querySelectorAll('.dup').forEach((btn) => {
+        btn.addEventListener('click', () => {
+          closeModal();
+          openTaskModal(btn.dataset.id);
+        });
+      });
+    }, 300);
+  };
+
+  titleEl.addEventListener('input', update);
+  if (descEl) descEl.addEventListener('input', update);
+  update();
+}
+
 // ---------- init ----------
 
 function wireStatic() {
@@ -812,6 +1141,14 @@ function wireStatic() {
   $('#btn-users').addEventListener('click', openUsersModal);
   $('#btn-trash').addEventListener('click', wrapAsync(openTrashModal));
   $('#btn-report').addEventListener('click', openReportModal);
+  $('#btn-search').addEventListener('click', openPalette);
+  $('#btn-theme').addEventListener('click', () => {
+    applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+  });
+  $('#prio-pill').addEventListener('click', () => {
+    filterPriority = filterPriority === 'high' ? '' : 'high';
+    render();
+  });
 }
 
 async function init() {

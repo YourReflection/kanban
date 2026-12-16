@@ -29,3 +29,9 @@ The helper logs in as admin using `data/admin-credentials.txt`.
 - Users cannot delete tasks (403); admin delete = trash (restore / purge).
 - Report: button "Отчёт" in the header (admin only), period picker.
 - Task numbers are sequential: №1, №2, ...
+- UI theme: dark by default, toggle in the header (localStorage `kb-theme`).
+  Styles live in `public/style.css` — palette variables in `:root` (light)
+  and `html[data-theme='dark']` (dark); new colors should use variables,
+  not hardcoded hex.
+- Ctrl+K opens the command palette (search + commands), implemented in
+  `public/app.js` (`openPalette`). Triage hints for new tasks — `wireTriage`.
