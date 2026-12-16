@@ -67,6 +67,11 @@
   --glow-1: rgba(37, 99, 235, 0.12);
   --glow-2: rgba(99, 102, 241, 0.1);
 
+  --dash-done: #059669;
+  --dash-work: #d97706;
+  --dash-volt: #2563eb;
+  --dash-dim: #94a3b8;
+
   --shadow-1: 0 1px 1px rgba(15, 23, 42, 0.04);
   --shadow-2: 0 4px 10px rgba(15, 23, 42, 0.08);
   --shadow-login: 0 24px 60px rgba(15, 23, 42, 0.12);
@@ -143,6 +148,11 @@ html[data-theme='dark'] {
 
   --glow-1: rgba(110, 139, 255, 0.16);
   --glow-2: rgba(77, 212, 172, 0.08);
+
+  --dash-done: #4dd4ac;
+  --dash-work: #ffb547;
+  --dash-volt: #6e8bff;
+  --dash-dim: #8a91a8;
 
   --shadow-1: 0 1px 1px rgba(0, 0, 0, 0.3);
   --shadow-2: 0 4px 12px rgba(0, 0, 0, 0.4);
@@ -1544,4 +1554,240 @@ html[data-theme='light'] .triage-dups-title {
   font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
   font-size: 10.5px;
   color: var(--muted);
+}
+
+/* ---------- dashboard ---------- */
+
+.dash {
+  display: flex;
+  flex-direction: column;
+  gap: 0.9rem;
+}
+
+.dash-kpis {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 0.7rem;
+}
+
+.dash-kpi {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.75rem 0.95rem;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+}
+
+.dash-kpi-label {
+  font-size: 12px;
+  color: var(--muted);
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.dash-kpi-value {
+  font-size: 30px;
+  font-weight: 700;
+  line-height: 1.1;
+}
+
+.dash-kpi-value.k-done {
+  color: var(--dash-done);
+}
+
+.dash-kpi-value.k-work {
+  color: var(--dash-work);
+}
+
+.dash-kpi-value.k-pct {
+  color: var(--dash-volt);
+}
+
+.dash-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(300px, 1fr));
+  gap: 0.7rem;
+}
+
+.dash-card {
+  background: var(--surface-2);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  padding: 0.85rem 1rem 1rem;
+}
+
+.dash-card h4 {
+  margin: 0 0 0.7rem;
+  font-size: 13.5px;
+  font-weight: 650;
+  color: var(--ink);
+}
+
+.dash-donut-wrap {
+  display: flex;
+  align-items: center;
+  gap: 1rem;
+  flex-wrap: wrap;
+}
+
+.dash-donut {
+  width: 150px;
+  height: 150px;
+  flex: 0 0 auto;
+}
+
+.dash-donut-center {
+  fill: var(--ink);
+  font-size: 26px;
+  font-weight: 700;
+}
+
+.dash-legend {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.35rem;
+  font-size: 13px;
+}
+
+.dash-legend li {
+  display: flex;
+  align-items: center;
+  gap: 0.45rem;
+}
+
+.dash-legend b {
+  margin-left: auto;
+  font-weight: 650;
+}
+
+.dash-legend-dot {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  display: inline-block;
+  flex: 0 0 auto;
+}
+
+.dash-chart {
+  width: 100%;
+  height: auto;
+  display: block;
+}
+
+.dash-baseline {
+  stroke: var(--line-2);
+  stroke-width: 1;
+}
+
+.dash-val {
+  fill: var(--muted);
+  font-size: 10px;
+  font-weight: 600;
+}
+
+.dash-axis {
+  fill: var(--muted);
+  font-size: 9.5px;
+}
+
+.dash-caption {
+  text-align: center;
+  font-size: 11.5px;
+  color: var(--muted);
+  margin-top: 0.3rem;
+}
+
+.dash-legend-inline {
+  display: flex;
+  gap: 1rem;
+  justify-content: center;
+  font-size: 12px;
+  color: var(--muted);
+  margin-top: 0.35rem;
+}
+
+.dash-legend-inline span {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.35rem;
+}
+
+.dash-hb-row {
+  display: flex;
+  align-items: center;
+  gap: 0.6rem;
+  margin-bottom: 0.5rem;
+  font-size: 13px;
+}
+
+.dash-hb-label {
+  flex: 0 0 34%;
+  max-width: 34%;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--muted-2);
+}
+
+.dash-hb-track {
+  flex: 1;
+  height: 10px;
+  background: var(--line);
+  border-radius: 99px;
+  overflow: hidden;
+}
+
+.dash-hb-track i {
+  display: block;
+  height: 100%;
+  border-radius: 99px;
+}
+
+.dash-hb-val {
+  flex: 0 0 auto;
+  min-width: 1.6em;
+  text-align: right;
+  font-weight: 650;
+}
+
+.dash-recent {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+  font-size: 13px;
+}
+
+.dash-recent li {
+  display: flex;
+  gap: 0.4rem;
+  align-items: baseline;
+  line-height: 1.35;
+}
+
+.dash-recent-title {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.dash-recent-date {
+  margin-left: auto;
+  flex: 0 0 auto;
+  font-size: 11px;
+  color: var(--muted);
+}
+
+.dash-empty {
+  padding: 3rem 1rem;
+  text-align: center;
 }

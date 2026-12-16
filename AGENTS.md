@@ -35,3 +35,7 @@ The helper logs in as admin using `data/admin-credentials.txt`.
   not hardcoded hex.
 - Ctrl+K opens the command palette (search + commands), implemented in
   `public/app.js` (`openPalette`). Triage hints for new tasks — `wireTriage`.
+- Dashboard (admin button): `openDashboardModal` in `public/app.js`, charts
+  are hand-rolled inline SVG (`dashDonut`, `dashBarChart`, `dashHBars`) —
+  no chart library. Chart colors come from `--dash-*` CSS variables so both
+  themes stay readable; don't hardcode hex in new charts.

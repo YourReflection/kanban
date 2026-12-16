@@ -76,6 +76,7 @@ function render() {
   $('#me-label').textContent = state.me.login + (admin ? ' (админ)' : '');
   $('#btn-users').hidden = !admin;
   $('#btn-report').hidden = !admin;
+  $('#btn-dashboard').hidden = !admin;
   $('#btn-trash').hidden = !admin;
   $('#btn-new-task').hidden = !admin;
   renderUserFilter(admin);
@@ -852,6 +853,7 @@ function openPalette() {
   const commands = [
     { label: 'Новая задача', hint: 'админ', run: () => openNewTaskModal(), adminOnly: true },
     { label: 'Отчёт за период', run: () => openReportModal(), adminOnly: true },
+    { label: 'Дашборд', run: () => openDashboardModal(), adminOnly: true },
     { label: 'Корзина', run: () => openTrashModal(), adminOnly: true },
     { label: 'Пользователи', run: () => openUsersModal(), adminOnly: true },
     {
@@ -1107,6 +1109,264 @@ function wireTriage() {
   update();
 }
 
+// ---------- dashboard (board-planner style) ----------
+
+const DASH_COL_COLORS = {
+  backlog: 'var(--dash-dim)',
+  work: 'var(--dash-work)',
+  review: 'var(--dash-volt)',
+  done: 'var(--dash-done)',
+};
+const DASH_CREATED_COLOR = 'var(--dash-volt)';
+const DASH_DONE_COLOR = 'var(--dash-done)';
+
+function dashStartOfWeek(date) {
+  const d = new Date(date);
+  d.setDate(d.getDate() - ((d.getDay() + 6) % 7)); // back to Monday
+  d.setHours(0, 0, 0, 0);
+  return d;
+}
+
+function dashWeeks(n) {
+  const cur = dashStartOfWeek(new Date());
+  const out = [];
+  for (let i = n - 1; i >= 0; i--) {
+    const s = new Date(cur);
+    s.setDate(s.getDate() - i * 7);
+    out.push(s);
+  }
+  return out;
+}
+
+function dashInWeek(iso, ws) {
+  if (!iso) return false;
+  const t = new Date(iso).getTime();
+  return t >= ws.getTime() && t < ws.getTime() + 7 * 86400000;
+}
+
+function dashPad2(n) {
+  return String(n).padStart(2, '0');
+}
+
+function dashLabel(ws) {
+  return ws.getDate() + '.' + dashPad2(ws.getMonth() + 1);
+}
+
+function dashDonut(parts, total) {
+  const r = 54;
+  const c = 2 * Math.PI * r;
+  let off = 0;
+  const segs = parts
+    .filter((p) => p.value > 0)
+    .map((p) => {
+      const len = (p.value / total) * c;
+      const s =
+        '<circle cx="70" cy="70" r="' + r + '" fill="none" style="stroke:' + p.color +
+        '" stroke-width="19" stroke-dasharray="' + len.toFixed(2) + ' ' + (c - len).toFixed(2) +
+        '" stroke-dashoffset="' + (-off).toFixed(2) + '"/>';
+      off += len;
+      return s;
+    })
+    .join('');
+  return (
+    '<svg viewBox="0 0 140 140" class="dash-donut"><g transform="rotate(-90 70 70)">' + segs +
+    '</g><text x="70" y="76" text-anchor="middle" class="dash-donut-center">' + total + '</text></svg>'
+  );
+}
+
+function dashBarChart(values, labels, color, opts) {
+  const o = opts || {};
+  const n = values.length;
+  const W = 320;
+  const H = 150;
+  const padL = 8;
+  const padR = 8;
+  const padB = o.dual ? 34 : 26;
+  const padT = 16;
+  const max = o.dual ? 1 : Math.max(1, ...values);
+  const slot = (W - padL - padR) / n;
+  const bw = Math.min(o.dual ? slot * 0.3 : slot * 0.6, 40);
+  let bars = '';
+  let txt = '';
+  for (let i = 0; i < n; i++) {
+    const v = values[i];
+    const h = v > 0 ? Math.max(2, ((H - padT - padB) * v) / max) : 0;
+    const x = padL + slot * i + (slot - bw) / 2;
+    const y = H - padB - h;
+    if (o.dual) {
+      // values = [[created, done], ...]
+      const pair = values[i];
+      const mx = Math.max(1, ...pair.flat());
+      const bw2 = bw / 2 - 1;
+      const h0 = pair[0] > 0 ? Math.max(2, ((H - padT - padB) * pair[0]) / mx) : 0;
+      const h1 = pair[1] > 0 ? Math.max(2, ((H - padT - padB) * pair[1]) / mx) : 0;
+      bars +=
+        '<rect x="' + x + '" y="' + (H - padB - h0) + '" width="' + bw2 + '" height="' + h0 +
+        '" rx="2" style="fill:' + DASH_CREATED_COLOR + '"/>' +
+        '<rect x="' + (x + bw2 + 2) + '" y="' + (H - padB - h1) + '" width="' + bw2 +
+        '" height="' + h1 + '" rx="2" style="fill:' + DASH_DONE_COLOR + '"/>';
+    } else {
+      bars += '<rect x="' + x + '" y="' + y + '" width="' + bw + '" height="' + h + '" rx="3" style="fill:' + color + '"/>';
+      if (v > 0) {
+        txt += '<text x="' + (x + bw / 2) + '" y="' + (y - 4) + '" text-anchor="middle" class="dash-val">' + v + '</text>';
+      }
+    }
+    txt +=
+      '<text x="' + (padL + slot * i + slot / 2) + '" y="' + (H - padB + 13) +
+      '" text-anchor="middle" class="dash-axis">' + labels[i] + '</text>';
+  }
+  return (
+    '<svg viewBox="0 0 ' + W + ' ' + H + '" class="dash-chart" preserveAspectRatio="xMidYMid meet">' +
+    '<line x1="' + padL + '" y1="' + (H - padB) + '" x2="' + (W - padR) + '" y2="' + (H - padB) +
+    '" class="dash-baseline"/>' + bars + txt + '</svg>'
+  );
+}
+
+function dashHBars(items) {
+  const max = Math.max(1, ...items.map((i) => i.value));
+  return items
+    .map(
+      (i) =>
+        '<div class="dash-hb-row">' +
+        '<span class="dash-hb-label" title="' + esc(i.label) + '">' + esc(i.label) + '</span>' +
+        '<span class="dash-hb-track"><i style="width:' + Math.round((i.value / max) * 100) + '%;background:' + (i.color || 'var(--accent)') + '"></i></span>' +
+        '<span class="dash-hb-val">' + i.value + '</span>' +
+        '</div>'
+    )
+    .join('');
+}
+
+function openDashboardModal() {
+  const tasks = state.tasks;
+  const total = tasks.length;
+  const byCol = {};
+  for (const c of state.columns) byCol[c] = tasks.filter((t) => t.column === c).length;
+  const done = byCol.done || 0;
+  const pct = total ? Math.round((done / total) * 100) : 0;
+
+  const kpis = [
+    { label: 'Всего задач', value: total, cls: '' },
+    { label: 'Выполнено', value: done, cls: 'k-done' },
+    { label: 'В работе', value: byCol.work || 0, cls: 'k-work' },
+    { label: 'Выполнение', value: pct + '%', cls: 'k-pct' },
+  ];
+
+  const donutParts = state.columns.map((c) => ({
+    label: COLUMN_TITLES[c] || c,
+    value: byCol[c] || 0,
+    color: DASH_COL_COLORS[c] || '#8a91a8',
+  }));
+  const donutLegend = donutParts
+    .map(
+      (p) =>
+        '<li><span class="dash-legend-dot" style="background:' + p.color + '"></span>' +
+        esc(p.label) + '<b>' + p.value + '</b></li>'
+    )
+    .join('');
+
+  const weeks = dashWeeks(8);
+  const donePerWeek = weeks.map((w) => tasks.filter((t) => dashInWeek(t.doneAt, w)).length);
+  const createdPerWeek = weeks.map((w) => tasks.filter((t) => dashInWeek(t.createdAt, w)).length);
+  const weekLabels = weeks.map(dashLabel);
+
+  // assignees
+  const byUser = new Map();
+  let unassigned = 0;
+  for (const t of tasks) {
+    if (!t.assignees.length) {
+      unassigned++;
+      continue;
+    }
+    for (const id of t.assignees) {
+      const u = userById(id);
+      const name = u ? u.login : id;
+      byUser.set(name, (byUser.get(name) || 0) + 1);
+    }
+  }
+  const assigneeItems = [...byUser.entries()]
+    .map(([label, value]) => ({ label, value }))
+    .sort((a, b) => b.value - a.value)
+    .slice(0, 7);
+  if (unassigned) assigneeItems.push({ label: 'Не назначен', value: unassigned, color: 'var(--muted)' });
+
+  const prioItems = [
+    { label: 'Высокий', value: tasks.filter((t) => t.priority === 'high').length, color: 'var(--badge-high-ink)' },
+    { label: 'Средний', value: tasks.filter((t) => t.priority === 'medium').length, color: 'var(--accent)' },
+    { label: 'Низкий', value: tasks.filter((t) => t.priority === 'low').length, color: 'var(--badge-low-ink)' },
+  ].filter((i) => i.value > 0);
+
+  const recent = tasks
+    .filter((t) => t.doneAt)
+    .sort((a, b) => String(b.doneAt).localeCompare(String(a.doneAt)))
+    .slice(0, 6);
+
+  const empty = !total;
+
+  const body =
+    '<div class="dash">' +
+    '<div class="dash-kpis">' +
+    kpis
+      .map(
+        (k) =>
+          '<div class="dash-kpi"><span class="dash-kpi-label">' + k.label + '</span>' +
+          '<span class="dash-kpi-value ' + k.cls + '">' + k.value + '</span></div>'
+      )
+      .join('') +
+    '</div>' +
+    (empty
+      ? '<div class="dash-empty muted">Пока нет задач — дашборд наполнится, когда появятся данные.</div>'
+      : '<div class="dash-grid">' +
+        '<div class="dash-card"><h4>Статусы</h4><div class="dash-donut-wrap">' +
+        dashDonut(donutParts, total) +
+        '<ul class="dash-legend">' + donutLegend + '</ul></div></div>' +
+
+        '<div class="dash-card"><h4>Скорость (задач закрыто/нед)</h4>' +
+        dashBarChart(donePerWeek, weekLabels, DASH_DONE_COLOR) +
+        '<div class="dash-caption">последние 8 недель</div></div>' +
+
+        '<div class="dash-card"><h4>Создано vs выполнено</h4>' +
+        dashBarChart(
+          weeks.map((w, i) => [createdPerWeek[i], donePerWeek[i]]),
+          weekLabels,
+          null,
+          { dual: true }
+        ) +
+        '<div class="dash-legend-inline">' +
+        '<span><i class="dash-legend-dot" style="background:' + DASH_CREATED_COLOR + '"></i>создано</span>' +
+        '<span><i class="dash-legend-dot" style="background:' + DASH_DONE_COLOR + '"></i>выполнено</span>' +
+        '</div></div>' +
+
+        '<div class="dash-card"><h4>По исполнителям</h4>' +
+        (assigneeItems.length
+          ? dashHBars(assigneeItems)
+          : '<div class="muted small">Никто не назначен</div>') +
+        '</div>' +
+
+        '<div class="dash-card"><h4>По приоритету</h4>' +
+        (prioItems.length ? dashHBars(prioItems) : '<div class="muted small">—</div>') +
+        '</div>' +
+
+        '<div class="dash-card"><h4>Последние закрытые</h4>' +
+        (recent.length
+          ? '<ul class="dash-recent">' +
+            recent
+              .map(
+                (t) =>
+                  '<li><span class="dup-seq">№' + (t.seq != null ? t.seq : '—') + '</span> ' +
+                  '<span class="dash-recent-title">' + esc(t.title) + '</span>' +
+                  '<span class="dash-recent-date">' + fmtDate(t.doneAt) + '</span></li>'
+              )
+              .join('') +
+            '</ul>'
+          : '<div class="muted small">Ещё ничего не закрыто</div>') +
+        '</div>' +
+        '</div>');
+
+  openModal('Дашборд', body, [{ label: 'Закрыть', class: 'btn', onClick: closeModal }], {
+    fullscreen: true,
+  });
+}
+
 // ---------- init ----------
 
 function wireStatic() {
@@ -1141,6 +1401,7 @@ function wireStatic() {
   $('#btn-users').addEventListener('click', openUsersModal);
   $('#btn-trash').addEventListener('click', wrapAsync(openTrashModal));
   $('#btn-report').addEventListener('click', openReportModal);
+  $('#btn-dashboard').addEventListener('click', wrapAsync(openDashboardModal));
   $('#btn-search').addEventListener('click', openPalette);
   $('#btn-theme').addEventListener('click', () => {
     applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
