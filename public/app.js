@@ -34,7 +34,28 @@ function esc(s) {
 }
 
 function wrapAsync(fn) {
-  return (...args) => Promise.resolve(fn(...args)).catch((err) => alert(err.message || err));
+  return (...args) => Promise.resolve(fn(...args)).catch((err) => toast(err.message || String(err), 'error'));
+}
+
+// ---------- toasts (replace blocking alert()) ----------
+
+function toast(message, type) {
+  let host = document.getElementById('toasts');
+  if (!host) {
+    host = document.createElement('div');
+    host.id = 'toasts';
+    document.body.appendChild(host);
+  }
+  const el = document.createElement('div');
+  el.className = 'toast' + (type ? ' toast-' + type : '');
+  el.textContent = String(message);
+  host.appendChild(el);
+  // enter on next frame so the transition runs
+  requestAnimationFrame(() => el.classList.add('show'));
+  setTimeout(() => {
+    el.classList.remove('show');
+    setTimeout(() => el.remove(), 300);
+  }, type === 'error' ? 6000 : 3500);
 }
 
 async function api(method, url, body) {
@@ -85,6 +106,7 @@ function render() {
   $('#btn-users').hidden = !admin;
   $('#btn-report').hidden = !admin;
   $('#btn-dashboard').hidden = !admin;
+  $('#btn-activity').hidden = !admin;
   $('#btn-trash').hidden = !admin;
   $('#btn-new-task').hidden = !admin;
   renderUserFilter(admin);
@@ -199,6 +221,33 @@ function assigneesHtml(t) {
   return chips || '<span class="muted small">—</span>';
 }
 
+// shared badges: open blockers, recurring, checklist progress, comment count
+function taskFlagsHtml(t) {
+  let out = '';
+  const blockers = (t.blockedBy || [])
+    .map((id) => state.tasks.find((x) => x.id === id))
+    .filter((b) => b && b.column !== 'done');
+  if (blockers.length) {
+    out +=
+      '<span class="badge blk" title="Заблокирована: ' +
+      esc(blockers.map((b) => '№' + (b.seq != null ? b.seq : '?')).join(', ')) +
+      '">🔒 ' + blockers.length + '</span>';
+  }
+  if (t.repeat) {
+    out += '<span class="badge rep" title="Повтор: ' + esc(REPEAT_TITLES[t.repeat] || t.repeat) + '">🔁</span>';
+  }
+  const chk = t.checklist || [];
+  if (chk.length) {
+    const done = chk.filter((c) => c.done).length;
+    out +=
+      '<span class="badge chk' + (done === chk.length ? ' all' : '') + '" title="Чек-лист">' +
+      '☑ ' + done + '/' + chk.length + '</span>';
+  }
+  const cmts = (t.comments || []).length;
+  if (cmts) out += '<span class="badge cmt-n" title="Комментарии">💬 ' + cmts + '</span>';
+  return out;
+}
+
 // list view: one table over all visible tasks (board-planner list mode)
 function renderList() {
   const board = $('#board');
@@ -234,7 +283,7 @@ function renderList() {
         esc(COLUMN_TITLES[t.column] || t.column) + '</span></td>' +
         '<td>' + priorityBadgeHtml(t) + '</td>' +
         '<td class="li-who">' + assigneesHtml(t) + (attCount ? ' <span class="badge att">📎' + attCount + '</span>' : '') + '</td>' +
-        '<td class="li-vis">' + vis + '</td>' +
+        '<td class="li-vis">' + vis + taskFlagsHtml(t) + '</td>' +
         '<td class="li-date muted small">' + fmtDate(t.updatedAt) + '</td>' +
         '</tr>'
       );
@@ -260,6 +309,7 @@ function renderBoard() {
 
   if (viewMode === 'list') {
     renderList();
+    paintPeerRings();
     return;
   }
 
@@ -313,7 +363,7 @@ function renderBoard() {
       card.innerHTML =
         '<div class="card-title">' + esc(t.title) + '</div>' +
         (t.desc ? '<div class="card-desc">' + esc(t.desc) + '</div>' : '') +
-        '<div class="card-meta">' + priBadge + attBadge + chips + badges + '</div>';
+        '<div class="card-meta">' + priBadge + attBadge + taskFlagsHtml(t) + chips + badges + '</div>';
 
       card.addEventListener('click', () => {
         if (Date.now() - lastDragAt < 250) return;
@@ -339,7 +389,7 @@ function renderBoard() {
           const next = document.querySelector('.column.col-' + col + ' .quick-add input');
           if (next) next.focus();
         } catch (err) {
-          alert(err.message);
+          toast(err.message, 'error');
         }
       });
       colEl.insertBefore(quick, list);
@@ -356,6 +406,7 @@ function renderBoard() {
       );
     }
   }
+  paintPeerRings();
 }
 
 async function onCardMoved(evt) {
@@ -370,7 +421,7 @@ async function onCardMoved(evt) {
     }
     await loadState();
   } catch (err) {
-    alert('Не удалось переместить: ' + err.message);
+    toast('Не удалось переместить: ' + err.message, 'error');
     await loadState().catch(() => {});
   }
 }
@@ -411,6 +462,10 @@ function closeModal() {
     pasteHandler = null;
   }
   $('#modal-root').innerHTML = '';
+  if (openTaskId) {
+    openTaskId = null;
+    heartbeatPresence(); // tell peers I let go of the card
+  }
 }
 
 document.addEventListener('keydown', (e) => {
@@ -482,11 +537,11 @@ function attachmentsHtml(t) {
 async function uploadFiles(taskId, files) {
   for (const file of files) {
     if (!file.type || !file.type.startsWith('image/')) {
-      alert('Только изображения: ' + file.name);
+      toast('Только изображения: ' + file.name, 'error');
       continue;
     }
     if (file.size > 8 * 1024 * 1024) {
-      alert('Файл больше 8 МБ: ' + file.name);
+      toast('Файл больше 8 МБ: ' + file.name, 'error');
       continue;
     }
     const b64 = await new Promise((resolve, reject) => {
@@ -511,7 +566,7 @@ function wireAttachments(task) {
     fileInput.addEventListener('change', () => {
       const files = Array.from(fileInput.files || []);
       fileInput.value = '';
-      if (files.length) uploadFiles(task.id, files).catch((err) => alert(err.message));
+      if (files.length) uploadFiles(task.id, files).catch((err) => toast(err.message, 'error'));
     });
   }
   document.querySelectorAll('.att-del').forEach((btn) => {
@@ -522,7 +577,7 @@ function wireAttachments(task) {
         await loadState();
         openTaskModal(task.id);
       } catch (err) {
-        alert(err.message);
+        toast(err.message, 'error');
       }
     });
   });
@@ -533,7 +588,7 @@ function wireAttachments(task) {
     );
     if (!files.length) return;
     e.preventDefault();
-    uploadFiles(task.id, files).catch((err) => alert(err.message));
+    uploadFiles(task.id, files).catch((err) => toast(err.message, 'error'));
   };
   document.addEventListener('paste', pasteHandler);
 }
@@ -551,8 +606,343 @@ function wireStatusPill() {
 function openTaskModal(id) {
   const t = state.tasks.find((x) => x.id === id);
   if (!t) return;
+  openTaskId = id; // presence: tell peers which card I have open
+  heartbeatPresence();
   if (state.me.role === 'admin') openAdminTaskModal(t);
   else openUserTaskModal(t);
+}
+
+// ---------- task modal sections: comments, log, checklist, blockers, repeat ----------
+
+function parseBullets(desc) {
+  return String(desc || '')
+    .split(/\r?\n/)
+    .map((l) => l.replace(/^\s*[-*•]\s+/, '').trim())
+    .filter((l, i, arr) => l.length >= 3 && arr.indexOf(l) === i)
+    .slice(0, 30);
+}
+
+function bulletLines(desc) {
+  return String(desc || '')
+    .split(/\r?\n/)
+    .filter((l) => /^\s*[-*•]\s+/.test(l))
+    .map((l) => l.replace(/^\s*[-*•]\s+/, '').trim())
+    .filter((l) => l.length >= 3)
+    .slice(0, 30);
+}
+
+function commentsHtml(t) {
+  const list = (t.comments || [])
+    .map((c) => {
+      const del =
+        state.me.role === 'admin' || c.authorId === state.me.id
+          ? ' <button type="button" class="cmt-del" data-cid="' + esc(c.id) + '" title="Удалить">×</button>'
+          : '';
+      return (
+        '<div class="cmt" data-cid="' + esc(c.id) + '">' +
+        '<div class="cmt-head"><b>' + esc(c.author) + '</b>' +
+        '<span class="muted small">' + fmtDate(c.at) + '</span>' + del + '</div>' +
+        '<div class="cmt-text">' + esc(c.text) + '</div>' +
+        '</div>'
+      );
+    })
+    .join('');
+  return (
+    '<fieldset><legend>Комментарии' + ((t.comments || []).length ? ' (' + t.comments.length + ')' : '') + '</legend>' +
+    '<div class="cmt-list" id="tm-comments">' + (list || '<div class="muted small">Пока пусто.</div>') + '</div>' +
+    '<div class="cmt-form">' +
+    '<textarea id="tm-cmt-text" rows="2" placeholder="Написать комментарий…"></textarea>' +
+    '<button type="button" class="btn small primary" id="tm-cmt-send">Отправить</button>' +
+    '</div></fieldset>'
+  );
+}
+
+function logHtml(t) {
+  const entries = (t.log || [])
+    .slice()
+    .reverse()
+    .map(
+      (l) =>
+        '<li><span class="log-when">' + fmtDate(l.at) + '</span> ' +
+        '<b>' + esc(l.actor || '—') + '</b> — ' + esc(l.text) + '</li>'
+    )
+    .join('');
+  return (
+    '<fieldset><legend>История изменений</legend>' +
+    '<ul class="history log-list">' + (entries || '<li class="muted">нет</li>') + '</ul></fieldset>'
+  );
+}
+
+function checklistHtml(t, editable) {
+  const items = t.checklist || [];
+  const doneCount = items.filter((c) => c.done).length;
+  const rows = items
+    .map((c) => {
+      const box = editable
+        ? '<input type="checkbox" data-cid="' + esc(c.id) + '"' + (c.done ? ' checked' : '') + '>'
+        : '<input type="checkbox" data-cid="' + esc(c.id) + '"' + (c.done ? ' checked' : '') + ' disabled>';
+      const del = editable
+        ? ' <button type="button" class="chk-del" data-cid="' + esc(c.id) + '" title="Удалить">×</button>'
+        : '';
+      return (
+        '<label class="chk-row' + (c.done ? ' done' : '') + '">' + box +
+        '<span class="chk-text">' + esc(c.text) + '</span>' + del + '</label>'
+      );
+    })
+    .join('');
+  return (
+    '<fieldset><legend>Чек-лист' +
+    (items.length ? ' <span class="chk-count">' + doneCount + '/' + items.length + '</span>' : '') +
+    '</legend>' +
+    '<div class="chk-list" id="tm-checklist">' + (rows || '<div class="muted small">Пусто — добавь пункты или собери из описания.</div>') + '</div>' +
+    (editable
+      ? '<div class="chk-form">' +
+        '<input type="text" id="tm-chk-new" placeholder="Новый пункт…" maxlength="300" autocomplete="off">' +
+        '<button type="button" class="btn small" id="tm-chk-add">+</button>' +
+        '<button type="button" class="btn small" id="tm-chk-fromdesc" title="Собрать пункты из строк описания, начинающихся с «-»">Из описания</button>' +
+        '</div>'
+      : '') +
+    '</fieldset>'
+  );
+}
+
+function blockersHtml(t, editable) {
+  const list = (t.blockedBy || [])
+    .map((id) => {
+      const b = state.tasks.find((x) => x.id === id);
+      if (!b) return '';
+      const open = b.column !== 'done';
+      return (
+        '<span class="blk-chip' + (open ? ' open' : ' closed') + '" data-id="' + esc(id) + '">' +
+        (open ? '🔒' : '✅') + ' №' + (b.seq != null ? b.seq : '?') + ' ' + esc(b.title.slice(0, 40)) +
+        (editable ? '<button type="button" class="blk-del" data-id="' + esc(id) + '" title="Снять блокировку">×</button>' : '') +
+        '</span>'
+      );
+    })
+    .join('');
+  const openCount = (t.blockedBy || []).filter((id) => {
+    const b = state.tasks.find((x) => x.id === id);
+    return b && b.column !== 'done';
+  }).length;
+  return (
+    '<fieldset><legend>Блокировки' + (openCount ? ' <span class="chk-count warn">' + openCount + '</span>' : '') + '</legend>' +
+    '<div class="blk-list">' + (list || '<div class="muted small">Нет — задача свободна.</div>') + '</div>' +
+    (editable
+      ? '<div class="chk-form">' +
+        '<input type="text" id="tm-blk-new" placeholder="№ задачи-блокировщика" inputmode="numeric" autocomplete="off">' +
+        '<button type="button" class="btn small" id="tm-blk-add">Добавить</button>' +
+        '</div>' +
+        '<p class="muted small">Пока блокировка открыта, задачу нельзя закрыть.</p>'
+      : '') +
+    '</fieldset>'
+  );
+}
+
+function repeatRowHtml(t, editable) {
+  const cur = t.repeat || '';
+  if (!editable) {
+    return cur
+      ? '<div class="side-row"><span>Повтор</span><b>' + esc(REPEAT_TITLES[cur] || cur) + '</b></div>'
+      : '';
+  }
+  const opt = (v, label) => '<option value="' + v + '"' + (cur === v ? ' selected' : '') + '>' + label + '</option>';
+  return (
+    '<div class="side-row"><span>Повтор</span><select id="tm-repeat">' +
+    opt('', 'не повторять') + opt('day', 'каждый день') + opt('week', 'каждую неделю') + opt('month', 'каждый месяц') +
+    '</select></div>'
+  );
+}
+
+const REPEAT_TITLES = { day: 'каждый день', week: 'каждую неделю', month: 'каждый месяц' };
+
+// wire interactive parts of the sections above; called after openModal
+function wireTaskSections(t, editable) {
+  const send = document.getElementById('tm-cmt-send');
+  if (send) {
+    send.addEventListener(
+      'click',
+      wrapAsync(async () => {
+        const ta = document.getElementById('tm-cmt-text');
+        const text = ta.value.trim();
+        if (!text) return;
+        const r = await api('POST', '/api/tasks/' + t.id + '/comments', { text });
+        ta.value = '';
+        updateLocalTask(r.task);
+        refreshTaskModal(t.id);
+        toast('Комментарий добавлен', 'success');
+      })
+    );
+  }
+  document.querySelectorAll('.cmt-del').forEach((btn) => {
+    btn.addEventListener(
+      'click',
+      wrapAsync(async () => {
+        const r = await api('DELETE', '/api/tasks/' + t.id + '/comments/' + btn.dataset.cid);
+        updateLocalTask(r.task);
+        refreshTaskModal(t.id);
+      })
+    );
+  });
+
+  if (editable) {
+    // checklist: toggle / add / remove / gather from description
+    document.querySelectorAll('#tm-checklist input[type=checkbox]').forEach((cb) => {
+      cb.addEventListener(
+        'change',
+        wrapAsync(async () => {
+          const items = (state.tasks.find((x) => x.id === t.id) || t).checklist || [];
+          const next = items.map((c) => (c.id === cb.dataset.cid ? { ...c, done: cb.checked } : c));
+          const r = await api('PATCH', '/api/tasks/' + t.id, { checklist: next });
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+        })
+      );
+    });
+    document.querySelectorAll('.chk-del').forEach((btn) => {
+      btn.addEventListener(
+        'click',
+        wrapAsync(async () => {
+          const items = (state.tasks.find((x) => x.id === t.id) || t).checklist || [];
+          const r = await api('PATCH', '/api/tasks/' + t.id, {
+            checklist: items.filter((c) => c.id !== btn.dataset.cid),
+          });
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+        })
+      );
+    });
+    const chkAdd = document.getElementById('tm-chk-add');
+    if (chkAdd) {
+      const addFromInput = async () => {
+        const inp = document.getElementById('tm-chk-new');
+        const text = inp.value.trim();
+        if (!text) return;
+        const items = (state.tasks.find((x) => x.id === t.id) || t).checklist || [];
+        const r = await api('PATCH', '/api/tasks/' + t.id, {
+          checklist: items.concat([{ id: 'k' + Date.now().toString(36), text, done: false }]),
+        });
+        inp.value = '';
+        updateLocalTask(r.task);
+        refreshTaskModal(t.id);
+      };
+      chkAdd.addEventListener('click', wrapAsync(addFromInput));
+      document.getElementById('tm-chk-new').addEventListener('keydown', (e) => {
+        if (e.key === 'Enter') {
+          e.preventDefault();
+          wrapAsync(addFromInput)();
+        }
+      });
+    }
+    const fromDesc = document.getElementById('tm-chk-fromdesc');
+    if (fromDesc) {
+      fromDesc.addEventListener(
+        'click',
+        wrapAsync(async () => {
+          const cur = state.tasks.find((x) => x.id === t.id) || t;
+          const bullets = bulletLines($('#tm-desc') ? $('#tm-desc').value : cur.desc);
+          if (!bullets.length) {
+            toast('В описании нет строк с «-» в начале', 'error');
+            return;
+          }
+          const have = new Set((cur.checklist || []).map((c) => c.text));
+          const add = bullets.filter((b) => !have.has(b)).map((b) => ({ id: 'k' + Math.random().toString(36).slice(2, 10), text: b, done: false }));
+          if (!add.length) {
+            toast('Все пункты описания уже в чек-листе', 'error');
+            return;
+          }
+          const r = await api('PATCH', '/api/tasks/' + t.id, {
+            checklist: (cur.checklist || []).concat(add),
+          });
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+          toast('Добавлено пунктов: ' + add.length, 'success');
+        })
+      );
+    }
+
+    // blockers: add by seq / remove
+    const blkAdd = document.getElementById('tm-blk-add');
+    if (blkAdd) {
+      blkAdd.addEventListener(
+        'click',
+        wrapAsync(async () => {
+          const inp = document.getElementById('tm-blk-new');
+          const seq = Number(inp.value.trim());
+          if (!seq) {
+            toast('Введи номер задачи', 'error');
+            return;
+          }
+          const target = state.tasks.find((x) => x.seq === seq);
+          if (!target) {
+            toast('Задача №' + seq + ' не найдена', 'error');
+            return;
+          }
+          if (target.id === t.id) {
+            toast('Задача не может блокировать саму себя', 'error');
+            return;
+          }
+          const cur = state.tasks.find((x) => x.id === t.id) || t;
+          const next = (cur.blockedBy || []).concat([target.id]);
+          const r = await api('PATCH', '/api/tasks/' + t.id, { blockedBy: next });
+          inp.value = '';
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+          toast('Добавлена блокировка №' + seq, 'success');
+        })
+      );
+    }
+    document.querySelectorAll('.blk-del').forEach((btn) => {
+      btn.addEventListener(
+        'click',
+        wrapAsync(async () => {
+          const cur = state.tasks.find((x) => x.id === t.id) || t;
+          const r = await api('PATCH', '/api/tasks/' + t.id, {
+            blockedBy: (cur.blockedBy || []).filter((id) => id !== btn.dataset.id),
+          });
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+        })
+      );
+    });
+
+    // repeat
+    const rep = document.getElementById('tm-repeat');
+    if (rep) {
+      rep.addEventListener(
+        'change',
+        wrapAsync(async () => {
+          const r = await api('PATCH', '/api/tasks/' + t.id, { repeat: rep.value });
+          updateLocalTask(r.task);
+          refreshTaskModal(t.id);
+          toast(rep.value ? 'Повтор: ' + (REPEAT_TITLES[rep.value] || rep.value) : 'Повтор выключен', 'success');
+        })
+      );
+    }
+  }
+}
+
+function updateLocalTask(task) {
+  const i = state.tasks.findIndex((x) => x.id === task.id);
+  if (i >= 0) state.tasks[i] = task;
+  else state.tasks.push(task);
+}
+
+// re-render modal content in place, preserving unsaved title/desc edits
+function refreshTaskModal(id) {
+  const t = state.tasks.find((x) => x.id === id);
+  if (!t || !document.querySelector('.modal')) return;
+  const titleEl = document.getElementById('tm-title');
+  const descEl = document.getElementById('tm-desc');
+  const savedTitle = titleEl ? titleEl.value : null;
+  const savedDesc = descEl ? descEl.value : null;
+  if (state.me.role === 'admin') openAdminTaskModal(t);
+  else openUserTaskModal(t);
+  const nt = document.getElementById('tm-title');
+  const nd = document.getElementById('tm-desc');
+  if (savedTitle !== null && nt) nt.value = savedTitle;
+  if (savedDesc !== null && nd) nd.value = savedDesc;
+  renderBoard();
+  paintPeerRings();
 }
 
 function openAdminTaskModal(t) {
@@ -600,6 +990,9 @@ function openAdminTaskModal(t) {
     '<div class="side-key">Описание</div>' +
     '<textarea id="tm-desc" rows="18">' + esc(t.desc) + '</textarea>' +
     attachmentsHtml(t) +
+    commentsHtml(t) +
+    checklistHtml(t, true) +
+    logHtml(t) +
     '</div>' +
     '<aside class="task-side">' +
     '<div class="side-row"><span>Тип</span><b>Задача</b></div>' +
@@ -610,8 +1003,10 @@ function openAdminTaskModal(t) {
     '</select></div>' +
     '<div class="side-row"><span>Номер</span><code class="side-id">№' +
     (t.seq != null ? t.seq : '—') + '</code></div>' +
+    repeatRowHtml(t, true) +
     '<div class="side-row"><span>Создано</span><span class="muted small">' + fmtDate(t.createdAt) + '</span></div>' +
     '<div class="side-row"><span>Изменено</span><span class="muted small">' + fmtDate(t.updatedAt) + '</span></div>' +
+    blockersHtml(t, true) +
     '<fieldset><legend>Назначено</legend>' +
     (assigneeBoxes || '<span class="muted">Пользователей нет</span>') +
     '</fieldset>' +
@@ -660,6 +1055,7 @@ function openAdminTaskModal(t) {
   ], { fullscreen: true });
   wireAttachments(t);
   wireStatusPill();
+  wireTaskSections(t, true);
 }
 
 function openUserTaskModal(t) {
@@ -687,14 +1083,19 @@ function openUserTaskModal(t) {
     '<div class="side-key">Описание</div>' +
     '<textarea id="tm-desc" rows="18">' + esc(t.desc) + '</textarea>' +
     attachmentsHtml(t) +
+    commentsHtml(t) +
+    checklistHtml(t, false) +
+    logHtml(t) +
     '</div>' +
     '<aside class="task-side">' +
     '<div class="side-row"><span>Тип</span><b>Задача</b></div>' +
     '<div class="side-row"><span>Приоритет</span>' + priLabel + '</div>' +
     '<div class="side-row"><span>Назначено</span><span class="card-meta nomargin">' +
     (chips || '<span class="muted small">—</span>') + '</span></div>' +
+    repeatRowHtml(t, false) +
     '<div class="side-row"><span>Создано</span><span class="muted small">' + fmtDate(t.createdAt) + '</span></div>' +
     '<div class="side-row"><span>Изменено</span><span class="muted small">' + fmtDate(t.updatedAt) + '</span></div>' +
+    blockersHtml(t, false) +
     '</aside>' +
     '</div>';
 
@@ -715,6 +1116,7 @@ function openUserTaskModal(t) {
   ], { fullscreen: true });
   wireAttachments(t);
   wireStatusPill();
+  wireTaskSections(t, false);
 }
 
 function openNewTaskModal() {
@@ -748,13 +1150,22 @@ function openNewTaskModal() {
         const title = $('#nt-title').value.trim();
         if (!title) throw new Error('Заголовок обязателен');
         const assignees = [...document.querySelectorAll('input[name=assignee]:checked')].map((i) => i.value);
+        const desc = $('#nt-desc').value;
+        // bullets in the description become checklist items (triageboard subtask suggestion)
+        const checklist = bulletLines(desc).map((text, i) => ({
+          id: 'k' + Date.now().toString(36) + i,
+          text,
+          done: false,
+        }));
         await api('POST', '/api/tasks', {
           title,
-          desc: $('#nt-desc').value,
+          desc,
           column: $('#nt-column').value,
           priority: $('#nt-priority').value,
           assignees,
+          checklist,
         });
+        if (checklist.length) toast('Создана задача + чек-лист из ' + checklist.length + ' пунктов', 'success');
         closeModal();
         await loadState();
       },
@@ -937,19 +1348,50 @@ function openReportModal() {
   });
 }
 
-// ---------- theme ----------
+// ---------- theme (auto / light / dark, follows the OS by default) ----------
 
-function currentTheme() {
-  return document.documentElement.dataset.theme === 'light' ? 'light' : 'dark';
+const THEME_CYCLE = ['auto', 'light', 'dark'];
+const THEME_ICONS = { auto: '◐', light: '☀', dark: '☾' };
+const THEME_NAMES = { auto: 'авто (как в системе)', light: 'светлая', dark: 'тёмная' };
+
+function themeMode() {
+  const m = document.documentElement.dataset.themeMode;
+  return THEME_CYCLE.includes(m) ? m : 'auto';
 }
 
-function applyTheme(t) {
-  document.documentElement.dataset.theme = t;
+function systemTheme() {
+  return window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+}
+
+function resolvedTheme() {
+  const m = themeMode();
+  return m === 'auto' ? systemTheme() : m;
+}
+
+function applyTheme(mode) {
+  if (!THEME_CYCLE.includes(mode)) mode = 'auto';
+  document.documentElement.dataset.themeMode = mode;
+  document.documentElement.dataset.theme = resolvedTheme();
   try {
-    localStorage.setItem('kb-theme', t);
+    localStorage.setItem('kb-theme', mode);
   } catch (e) {
     /* private mode */
   }
+  const btn = $('#btn-theme');
+  if (btn) {
+    btn.textContent = THEME_ICONS[mode];
+    btn.title = 'Тема: ' + THEME_NAMES[mode] + ' (клик — сменить)';
+  }
+}
+
+// re-resolve when the OS switches scheme while in auto mode
+if (window.matchMedia) {
+  const mq = window.matchMedia('(prefers-color-scheme: dark)');
+  const onChange = () => {
+    if (themeMode() === 'auto') document.documentElement.dataset.theme = resolvedTheme();
+  };
+  if (mq.addEventListener) mq.addEventListener('change', onChange);
+  else if (mq.addListener) mq.addListener(onChange);
 }
 
 // ---------- command palette (Ctrl+K) ----------
@@ -993,8 +1435,8 @@ function openPalette() {
     { label: 'Корзина', run: () => openTrashModal(), adminOnly: true },
     { label: 'Пользователи', run: () => openUsersModal(), adminOnly: true },
     {
-      label: currentTheme() === 'dark' ? 'Светлая тема' : 'Тёмная тема',
-      run: () => applyTheme(currentTheme() === 'dark' ? 'light' : 'dark'),
+      label: 'Тема: ' + THEME_NAMES[themeMode()] + ' → ' + THEME_NAMES[THEME_CYCLE[(THEME_CYCLE.indexOf(themeMode()) + 1) % 3]],
+      run: () => applyTheme(THEME_CYCLE[(THEME_CYCLE.indexOf(themeMode()) + 1) % 3]),
     },
     {
       label: 'Сбросить фильтры',
@@ -1210,6 +1652,12 @@ function wireTriage() {
           '</div>';
       } else {
         html += '<div class="triage-suggest muted">Приоритет: оставляю как есть, маркеров срочности не нашёл.</div>';
+      }
+      const bullets = descEl ? bulletLines(descEl.value) : [];
+      if (bullets.length) {
+        html +=
+          '<div class="triage-suggest muted triage-chk">• в описании пунктов с «-»: ' +
+          bullets.length + ' — станут чек-листом при создании.</div>';
       }
       if (dups.length) {
         html += '<div class="triage-dups"><div class="triage-dups-title">⚠ Возможный дубликат</div>';
@@ -1505,6 +1953,144 @@ function openDashboardModal() {
   });
 }
 
+// ---------- presence (poll /api/presence, ring the card someone has open) ----------
+
+let presencePeers = [];
+let presenceTimer = null;
+let openTaskId = null; // task whose modal is open right now (mine)
+
+async function heartbeatPresence() {
+  if (state && state.me) {
+    try {
+      const r = await api('POST', '/api/presence', { openTask: openTaskId });
+      if (r && Array.isArray(r.peers)) {
+        presencePeers = r.peers;
+        renderPresence();
+      }
+    } catch (e) {
+      /* session gone — api() already handled 401 */
+    }
+  }
+}
+
+function startPresence() {
+  stopPresence();
+  heartbeatPresence();
+  presenceTimer = setInterval(heartbeatPresence, 15000);
+}
+
+function stopPresence() {
+  if (presenceTimer) clearInterval(presenceTimer);
+  presenceTimer = null;
+  presencePeers = [];
+}
+
+function colorFor(login) {
+  const colors = ['#6e8bff', '#4dd4ac', '#ffb547', '#ff5c7a', '#c4b5fd', '#38bdf8', '#f472b6'];
+  let h = 0;
+  for (let i = 0; i < login.length; i++) h = (h * 31 + login.charCodeAt(i)) >>> 0;
+  return colors[h % colors.length];
+}
+
+function renderPresence() {
+  const host = $('#presence');
+  if (!host) return;
+  const seen = new Set();
+  host.innerHTML = presencePeers
+    .map((p) => {
+      if (seen.has(p.userId)) return '';
+      seen.add(p.userId);
+      const me = p.userId === state.me.id;
+      return (
+        '<span class="pv-avatar' + (me ? ' me' : '') + '" style="background:' + colorFor(p.login) +
+        '" title="' + esc(p.login) + (me ? ' (ты)' : '') + '">' + esc(p.login.slice(0, 1).toUpperCase()) + '</span>'
+      );
+    })
+    .join('');
+  paintPeerRings();
+}
+
+// highlight cards other people currently have open
+function paintPeerRings() {
+  const openByOthers = new Map();
+  for (const p of presencePeers) {
+    if (p.userId === state.me.id || !p.openTaskId) continue;
+    openByOthers.set(p.openTaskId, p.login);
+  }
+  document.querySelectorAll('.card, .list-row').forEach((el) => {
+    const id = el.dataset.id;
+    const who = openByOthers.get(id);
+    el.classList.toggle('peer-open', !!who);
+    let tag = el.querySelector('.peer-tag');
+    if (who) {
+      if (!tag) {
+        tag = document.createElement('span');
+        tag.className = 'peer-tag';
+        el.appendChild(tag);
+      }
+      tag.textContent = who;
+      tag.style.background = colorFor(who);
+    } else if (tag) {
+      tag.remove();
+    }
+  });
+}
+
+// ---------- activity feed (tail of audit.log, admin) ----------
+
+const ACTIVITY_TEXT = {
+  login: 'вошёл в систему',
+  logout: 'вышел',
+  login_failed: 'неудачная попытка входа',
+  task_create: 'создал задачу',
+  task_update: 'изменил задачу',
+  task_move: 'переместил задачи',
+  task_trash: 'отправил в корзину',
+  task_restore: 'восстановил из корзины',
+  task_purge: 'удалил навсегда',
+  attachment_add: 'прикрепил вложение',
+  attachment_delete: 'удалил вложение',
+  user_create: 'создал пользователя',
+  user_password: 'сменил пароль',
+  user_delete: 'удалил пользователя',
+  comment_add: 'добавил комментарий',
+  comment_delete: 'удалён комментарий',
+};
+
+function activityLine(a) {
+  const what = ACTIVITY_TEXT[a.action] || a.action;
+  const d = a.details || {};
+  let extra = '';
+  if (a.seq != null) extra += ' №' + a.seq;
+  if (d.title) extra += ' «' + d.title + '»';
+  else if (d.login) extra += ' ' + d.login;
+  else if (d.name) extra += ' ' + d.name;
+  else if (d.column) extra += ' → ' + (COLUMN_TITLES[d.column] || d.column);
+  else if (d.count) extra += ': ' + d.count + ' шт.';
+  else if (d.fields) extra += ' (' + d.fields.join(', ') + ')';
+  if (d.recurring) extra += ' [по повтору]';
+  return what + extra;
+}
+
+async function openActivityModal() {
+  const data = await api('GET', '/api/activity?limit=60');
+  const rows = data.items
+    .map(
+      (a) =>
+        '<li class="act-row">' +
+        '<span class="act-time">' + fmtDate(a.ts) + '</span>' +
+        '<span class="act-who" style="color:' + colorFor(a.actor || '?') + '">' + esc(a.actor || '—') + '</span>' +
+        '<span class="act-what">' + esc(activityLine(a)) + '</span>' +
+        '</li>'
+    )
+    .join('');
+  openModal(
+    'Лента активности',
+    rows ? '<ul class="act-list">' + rows + '</ul>' : '<div class="muted">Пока пусто.</div>',
+    [{ label: 'Закрыть', class: 'btn', onClick: closeModal }]
+  );
+}
+
 // ---------- init ----------
 
 function wireStatic() {
@@ -1520,6 +2106,7 @@ function wireStatic() {
         f.password.value = '';
         await loadState();
         showApp();
+        startPresence();
       } catch (err) {
         errBox.textContent = err.message;
         errBox.hidden = false;
@@ -1531,6 +2118,7 @@ function wireStatic() {
     'click',
     wrapAsync(async () => {
       await api('POST', '/api/logout');
+      stopPresence();
       showLogin();
     })
   );
@@ -1539,6 +2127,7 @@ function wireStatic() {
   $('#btn-users').addEventListener('click', openUsersModal);
   $('#btn-trash').addEventListener('click', wrapAsync(openTrashModal));
   $('#btn-report').addEventListener('click', openReportModal);
+  $('#btn-activity').addEventListener('click', wrapAsync(openActivityModal));
   $('#btn-dashboard').addEventListener('click', wrapAsync(openDashboardModal));
   $('#btn-search').addEventListener('click', openPalette);
   $('#btn-view').addEventListener('click', () => {
@@ -1559,7 +2148,7 @@ function wireStatic() {
     render();
   });
   $('#btn-theme').addEventListener('click', () => {
-    applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
+    applyTheme(THEME_CYCLE[(THEME_CYCLE.indexOf(themeMode()) + 1) % 3]);
   });
   $('#prio-pill').addEventListener('click', () => {
     filterPriority = filterPriority === 'high' ? '' : 'high';
@@ -1569,11 +2158,14 @@ function wireStatic() {
 
 async function init() {
   wireStatic();
+  applyTheme(themeMode()); // set the cycle button icon
   try {
     await loadState();
     showApp();
+    startPresence();
   } catch (e) {
     showLogin();
+    stopPresence();
   }
 }
 

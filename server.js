@@ -13,6 +13,10 @@ const PUBLIC_DIR = path.join(ROOT, 'public');
 const COLUMNS = ['backlog', 'work', 'review', 'done'];
 const VISIBILITY_MODES = ['auto', 'show', 'hide'];
 const PRIORITIES = ['high', 'medium', 'low'];
+const REPEATS = ['day', 'week', 'month'];
+const LOG_LIMIT = 200;
+const COLUMN_TITLES_RU = { backlog: 'Бэклог', work: 'В работе', review: 'На проверке', done: 'Готово' };
+const REPEAT_TITLES_RU = { day: 'каждый день', week: 'каждую неделю', month: 'каждый месяц' };
 const ATT_MIME = { 'image/png': '.png', 'image/jpeg': '.jpg', 'image/gif': '.gif', 'image/webp': '.webp' };
 const UPLOAD_DIR = path.join(DATA_DIR, 'uploads');
 const MAX_ATTACH_BYTES = 8 * 1024 * 1024;
@@ -211,6 +215,11 @@ function publicTask(task, user) {
       : [],
     assignees: task.assignees.slice(),
     history: task.history.slice(),
+    comments: Array.isArray(task.comments) ? task.comments : [],
+    log: Array.isArray(task.log) ? task.log : [],
+    checklist: Array.isArray(task.checklist) ? task.checklist : [],
+    blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy : [],
+    repeat: REPEATS.includes(task.repeat) ? task.repeat : '',
     createdAt: task.createdAt,
     updatedAt: task.updatedAt,
   };
@@ -297,6 +306,63 @@ function findTask(id) {
   return task;
 }
 
+// append a human-readable entry to the task's own change log
+function logTask(task, actor, text) {
+  if (!Array.isArray(task.log)) task.log = [];
+  task.log.push({ at: nowIso(), actor: actor || null, text: String(text).slice(0, 300) });
+  if (task.log.length > LOG_LIMIT) task.log.splice(0, task.log.length - LOG_LIMIT);
+}
+
+function sanitizeChecklist(v) {
+  if (!Array.isArray(v)) return null;
+  return v
+    .filter((x) => x && typeof x.text === 'string' && x.text.trim())
+    .slice(0, 100)
+    .map((x) => ({
+      id: String(x.id || crypto.randomBytes(4).toString('hex')).slice(0, 40),
+      text: x.text.trim().slice(0, 500),
+      done: !!x.done,
+    }));
+}
+
+// tasks that still block this one (blockers not in done and not deleted)
+function openBlockers(task) {
+  if (!Array.isArray(task.blockedBy) || !task.blockedBy.length) return [];
+  return task.blockedBy
+    .map((id) => db.tasks.find((t) => t.id === id))
+    .filter((t) => t && !t.deletedAt && t.column !== 'done');
+}
+
+// next occurrence of a recurring task: fresh copy in backlog, checklist unchecked
+function spawnRecurring(task, user) {
+  const next = {
+    id: 't' + crypto.randomBytes(6).toString('hex'),
+    seq: (db.seq = (typeof db.seq === 'number' ? db.seq : 0) + 1),
+    title: task.title,
+    desc: task.desc,
+    column: 'backlog',
+    order: db.tasks.filter((t) => t.column === 'backlog').length,
+    priority: task.priority,
+    assignees: task.assignees.slice(),
+    history: task.assignees.map((id) => ({ userId: id, at: nowIso() })),
+    visibility: Object.assign({}, task.visibility),
+    comments: [],
+    log: [],
+    checklist: (Array.isArray(task.checklist) ? task.checklist : []).map((c) => ({
+      id: c.id,
+      text: c.text,
+      done: false,
+    })),
+    blockedBy: Array.isArray(task.blockedBy) ? task.blockedBy.slice() : [],
+    repeat: task.repeat,
+    createdAt: nowIso(),
+    updatedAt: nowIso(),
+  };
+  logTask(next, user.login, 'создана по повтору («' + (REPEAT_TITLES_RU[task.repeat] || task.repeat) + '»)');
+  db.tasks.push(next);
+  return next;
+}
+
 // ---------- api handlers ----------
 
 function apiLogin(req, res, ip) {
@@ -328,7 +394,10 @@ function apiLogin(req, res, ip) {
 function apiLogout(req, res) {
   const token = parseCookies(req).kb_token;
   const user = currentUser(req);
-  if (token) dropSession(token);
+  if (token) {
+    dropSession(token);
+    presence.delete(token);
+  }
   if (user) audit('logout', user.login, null);
   json(res, 200, { ok: true }, { 'Set-Cookie': 'kb_token=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0' });
 }
@@ -368,9 +437,17 @@ async function apiCreateTask(req, res) {
     assignees,
     history: assignees.map((id) => ({ userId: id, at: nowIso() })),
     visibility: {},
+    comments: [],
+    log: [],
+    checklist: sanitizeChecklist(body.checklist) || [],
+    blockedBy: Array.isArray(body.blockedBy)
+      ? body.blockedBy.filter((id) => id !== '' && db.tasks.some((t) => t.id === id))
+      : [],
+    repeat: REPEATS.includes(body.repeat) ? body.repeat : '',
     createdAt: nowIso(),
     updatedAt: nowIso(),
   };
+  logTask(task, user.login, 'создана задача');
   db.tasks.push(task);
   saveDb();
   audit('task_create', user.login, { id: task.id, title: task.title });
@@ -385,22 +462,67 @@ async function apiPatchTask(req, res, id) {
   if (!isAdmin && !taskVisibleFor(task, user)) throw new HttpError(403, 'task not visible to you');
   const body = await readJson(req);
 
-  if (typeof body.desc === 'string') task.desc = body.desc.slice(0, 5000);
+  // a task with open blockers cannot be CLOSED — refuse only an actual move to done
+  if (
+    typeof body.column === 'string' &&
+    COLUMNS.includes(body.column) &&
+    body.column === 'done' &&
+    task.column !== 'done'
+  ) {
+    const blockers = openBlockers(task);
+    if (blockers.length) {
+      throw new HttpError(
+        409,
+        'Сначала закрой заблокировавшие задачи: ' +
+          blockers.map((b) => '№' + (b.seq != null ? b.seq : b.id)).join(', ')
+      );
+    }
+  }
+
+  const changes = [];
+  if (typeof body.desc === 'string') {
+    const d = body.desc.slice(0, 5000);
+    if (d !== task.desc) changes.push('описание изменено');
+    task.desc = d;
+  }
   if (isAdmin && typeof body.title === 'string') {
     const title = body.title.trim().slice(0, 200);
-    if (title) task.title = title;
+    if (title && title !== task.title) {
+      changes.push('заголовок изменён');
+      task.title = title;
+    }
   }
   if (typeof body.column === 'string' && COLUMNS.includes(body.column)) {
     const prevColumn = task.column;
     task.column = body.column;
+    if (task.column !== prevColumn) {
+      changes.push('перемещена: ' + (COLUMN_TITLES_RU[prevColumn] || prevColumn) + ' → ' + (COLUMN_TITLES_RU[task.column] || task.column));
+    }
     if (task.column === 'done' && prevColumn !== 'done') task.doneAt = nowIso();
     if (task.column !== 'done' && prevColumn === 'done') delete task.doneAt;
   }
-  if (isAdmin && PRIORITIES.includes(body.priority)) task.priority = body.priority;
+  if (isAdmin && PRIORITIES.includes(body.priority) && body.priority !== task.priority) {
+    changes.push('приоритет: ' + task.priority + ' → ' + body.priority);
+    task.priority = body.priority;
+  }
   if (isAdmin && Array.isArray(body.assignees)) {
     const valid = body.assignees.filter((id) => db.users.some((u) => u.id === id));
+    const added = valid.filter((id) => !task.assignees.includes(id));
+    const removed = task.assignees.filter((id) => !valid.includes(id));
     for (const id of valid) {
       if (!task.assignees.includes(id)) task.history.push({ userId: id, at: nowIso() });
+    }
+    if (added.length || removed.length) {
+      const name = (uid) => {
+        const u = db.users.find((x) => x.id === uid);
+        return u ? u.login : uid;
+      };
+      changes.push(
+        'назначение: ' +
+          (added.length ? '+' + added.map(name).join(', ') : '') +
+          (added.length && removed.length ? ', ' : '') +
+          (removed.length ? '−' + removed.map(name).join(', ') : '')
+      );
     }
     task.assignees = valid;
   }
@@ -409,12 +531,59 @@ async function apiPatchTask(req, res, id) {
     for (const [uid, mode] of Object.entries(body.visibility)) {
       if (VISIBILITY_MODES.includes(mode) && db.users.some((u) => u.id === uid)) next[uid] = mode;
     }
+    if (JSON.stringify(next) !== JSON.stringify(task.visibility || {})) changes.push('видимость изменена');
     task.visibility = next;
   }
+  if (isAdmin && body.checklist !== undefined) {
+    const next = sanitizeChecklist(body.checklist);
+    if (next) {
+      const before = new Map((task.checklist || []).map((c) => [c.id, c]));
+      const doneCount = next.filter((c) => c.done).length;
+      const wasDone = (task.checklist || []).filter((c) => c.done).length;
+      if (next.length !== (task.checklist || []).length) changes.push('чек-лист: ' + next.length + ' пунктов');
+      else if (doneCount !== wasDone) changes.push('чек-лист: ' + doneCount + '/' + next.length + ' выполнено');
+      for (const c of next) {
+        const old = before.get(c.id);
+        if (old && old.done !== c.done) changes.push((c.done ? 'выполнено: ' : 'отменено: ') + c.text);
+      }
+      task.checklist = next;
+    }
+  }
+  if (isAdmin && Array.isArray(body.blockedBy)) {
+    const next = body.blockedBy.filter((bid) => bid !== task.id && db.tasks.some((t) => t.id === bid && !t.deletedAt));
+    if (JSON.stringify(next) !== JSON.stringify(task.blockedBy || [])) {
+      changes.push('блокировки: ' + (next.length ? next.map((b) => {
+        const t = db.tasks.find((x) => x.id === b);
+        return '№' + (t && t.seq != null ? t.seq : b);
+      }).join(', ') : 'сняты'));
+    }
+    task.blockedBy = next;
+  }
+  if (isAdmin && body.repeat !== undefined) {
+    const rep = REPEATS.includes(body.repeat) ? body.repeat : '';
+    if (rep !== (task.repeat || '')) {
+      changes.push('повтор: ' + (rep || 'выключен'));
+      task.repeat = rep;
+    }
+  }
+
   task.updatedAt = nowIso();
+  for (const c of changes) logTask(task, user.login, c);
   saveDb();
   audit('task_update', user.login, { id: task.id, fields: Object.keys(body) });
-  json(res, 200, { task: publicTask(task, user) });
+
+  // recurring: closing a repeating task spawns its next occurrence in backlog
+  let spawned = null;
+  if (task.column === 'done' && REPEATS.includes(task.repeat)) {
+    spawned = spawnRecurring(task, user);
+    if (spawned) {
+      logTask(task, user.login, 'создан повтор: №' + spawned.seq);
+      saveDb();
+      audit('task_create', user.login, { id: spawned.id, title: spawned.title, recurring: true });
+    }
+  }
+
+  json(res, 200, { task: publicTask(task, user), spawned: spawned ? publicTask(spawned, user) : null });
 }
 
 async function apiMoveBoard(req, res) {
@@ -431,17 +600,43 @@ async function apiMoveBoard(req, res) {
     }
     return t;
   });
+  // dragging into done is a close: blocked tasks refuse (409, same as PATCH)
+  if (column === 'done') {
+    const blocked = tasks.filter((t) => t.column !== 'done' && openBlockers(t).length);
+    if (blocked.length) {
+      throw new HttpError(
+        409,
+        'Заблокированы, закрыть нельзя: ' +
+          blocked.map((t) => '№' + (t.seq != null ? t.seq : t.id)).join(', ')
+      );
+    }
+  }
+  const spawned = [];
   tasks.forEach((t, i) => {
     const prevColumn = t.column;
     t.column = column;
     t.order = i;
-    if (column === 'done' && prevColumn !== 'done') t.doneAt = nowIso();
-    if (column !== 'done' && prevColumn === 'done') delete t.doneAt;
+    if (column === 'done' && prevColumn !== 'done') {
+      t.doneAt = nowIso();
+      logTask(t, user.login, 'перемещена: ' + (COLUMN_TITLES_RU[prevColumn] || prevColumn) + ' → ' + (COLUMN_TITLES_RU[column] || column));
+      if (REPEATS.includes(t.repeat)) {
+        const next = spawnRecurring(t, user);
+        if (next) {
+          logTask(t, user.login, 'создан повтор: №' + next.seq);
+          spawned.push(next);
+          audit('task_create', user.login, { id: next.id, title: next.title, recurring: true });
+        }
+      }
+    }
+    if (column !== 'done' && prevColumn === 'done') {
+      delete t.doneAt;
+      logTask(t, user.login, 'возвращена из «Готово»: ' + (COLUMN_TITLES_RU[column] || column));
+    }
     t.updatedAt = nowIso();
   });
   saveDb();
   audit('task_move', user.login, { column, count: tasks.length });
-  json(res, 200, { ok: true });
+  json(res, 200, { ok: true, spawned: spawned.map((s) => publicTask(s, user)) });
 }
 
 function apiDeleteTask(req, res, id) {
@@ -667,6 +862,115 @@ function serveUpload(res, file) {
   });
 }
 
+// ---------- comments ----------
+
+async function apiAddComment(req, res, id) {
+  const user = requireUser(req);
+  const task = findTask(id);
+  if (task.deletedAt) throw new HttpError(410, 'task in trash');
+  if (user.role !== 'admin' && !taskVisibleFor(task, user)) throw new HttpError(403, 'task not visible to you');
+  const body = await readJson(req);
+  const text = String(body.text || '').trim().slice(0, 4000);
+  if (!text) throw new HttpError(400, 'comment text is required');
+  if (!Array.isArray(task.comments)) task.comments = [];
+  const comment = {
+    id: 'c' + crypto.randomBytes(5).toString('hex'),
+    author: user.login,
+    authorId: user.id,
+    text,
+    at: nowIso(),
+  };
+  task.comments.push(comment);
+  logTask(task, user.login, 'добавлен комментарий');
+  task.updatedAt = nowIso();
+  saveDb();
+  audit('comment_add', user.login, { task: task.id });
+  json(res, 201, { comment, task: publicTask(task, user) });
+}
+
+function apiDeleteComment(req, res, taskId, cid) {
+  const user = requireUser(req);
+  const task = findTask(taskId);
+  if (task.deletedAt) throw new HttpError(410, 'task in trash');
+  if (user.role !== 'admin' && !taskVisibleFor(task, user)) throw new HttpError(403, 'task not visible to you');
+  const comments = Array.isArray(task.comments) ? task.comments : [];
+  const c = comments.find((x) => x.id === cid);
+  if (!c) throw new HttpError(404, 'comment not found');
+  if (user.role !== 'admin' && c.authorId !== user.id) {
+    throw new HttpError(403, 'only the author or admin can delete');
+  }
+  task.comments = comments.filter((x) => x.id !== cid);
+  logTask(task, user.login, 'удалён комментарий');
+  task.updatedAt = nowIso();
+  saveDb();
+  audit('comment_delete', user.login, { task: task.id });
+  json(res, 200, { task: publicTask(task, user) });
+}
+
+// ---------- presence (who is online, which card is open) ----------
+
+const presence = new Map(); // session token -> { userId, openTaskId, at }
+const PRESENCE_TTL_MS = 45000;
+
+function presenceList() {
+  const now = Date.now();
+  const out = [];
+  for (const [token, p] of presence) {
+    if (now - p.at > PRESENCE_TTL_MS) {
+      presence.delete(token);
+      continue;
+    }
+    const u = db.users.find((x) => x.id === p.userId);
+    if (u) out.push({ userId: p.userId, login: u.login, openTaskId: p.openTaskId });
+  }
+  return out;
+}
+
+function apiPresenceHeartbeat(req, res) {
+  const user = requireUser(req);
+  const token = parseCookies(req).kb_token;
+  return readJson(req).then((body) => {
+    const openTaskId = typeof body.openTask === 'string' && db.tasks.some((t) => t.id === body.openTask)
+      ? body.openTask
+      : null;
+    presence.set(token, { userId: user.id, openTaskId, at: Date.now() });
+    json(res, 200, { ok: true, peers: presenceList() });
+  });
+}
+
+function apiPresenceList(req, res) {
+  requireUser(req);
+  json(res, 200, { peers: presenceList() });
+}
+
+// ---------- activity feed (tail of audit.log) ----------
+
+function apiActivity(req, res, url) {
+  requireAdmin(req);
+  const limit = Math.min(200, Math.max(1, Number(url.searchParams.get('limit')) || 50));
+  let lines = [];
+  try {
+    lines = fs.readFileSync(path.join(DATA_DIR, 'audit.log'), 'utf8').split(/\r?\n/).filter(Boolean);
+  } catch {
+    lines = [];
+  }
+  const items = [];
+  for (let i = lines.length - 1; i >= 0 && items.length < limit; i--) {
+    try {
+      const a = JSON.parse(lines[i]);
+      // attach seq for task-related events so the feed can show №N
+      if (a.details && a.details.id) {
+        const t = db.tasks.find((x) => x.id === a.details.id);
+        if (t) a.seq = t.seq;
+      }
+      items.push(a);
+    } catch {
+      /* skip broken line */
+    }
+  }
+  json(res, 200, { items });
+}
+
 // ---------- static ----------
 
 const MIME = {
@@ -720,11 +1024,19 @@ async function handle(req, res) {
     if (method === 'POST' && p === '/api/users') return apiCreateUser(req, res);
     if (method === 'GET' && p === '/api/trash') return apiTrash(req, res);
     if (method === 'GET' && p === '/api/report') return apiReport(req, res, url);
+    if (method === 'GET' && p === '/api/activity') return apiActivity(req, res, url);
+    if (method === 'GET' && p === '/api/presence') return apiPresenceList(req, res);
+    if (method === 'POST' && p === '/api/presence') return apiPresenceHeartbeat(req, res);
 
     let am = p.match(/^\/api\/tasks\/([a-z0-9]+)\/attachments$/);
     if (am && method === 'POST') return apiAddAttachment(req, res, am[1]);
     am = p.match(/^\/api\/tasks\/([a-z0-9]+)\/attachments\/([a-z0-9.]+)$/);
     if (am && method === 'DELETE') return apiDeleteAttachment(req, res, am[1], am[2]);
+
+    am = p.match(/^\/api\/tasks\/([a-z0-9]+)\/comments$/);
+    if (am && method === 'POST') return apiAddComment(req, res, am[1]);
+    am = p.match(/^\/api\/tasks\/([a-z0-9]+)\/comments\/([a-z0-9]+)$/);
+    if (am && method === 'DELETE') return apiDeleteComment(req, res, am[1], am[2]);
 
     am = p.match(/^\/api\/tasks\/([a-z0-9]+)\/restore$/);
     if (am && method === 'POST') return apiRestoreTask(req, res, am[1]);

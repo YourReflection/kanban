@@ -43,3 +43,15 @@ The helper logs in as admin using `data/admin-credentials.txt`.
   ('board' | 'list', persisted as `kb-view`); shared row badges go through
   `priorityBadgeHtml` / `assigneesHtml`. "Stuck" = `isStuck()` (work/review,
   no update for 7 days) — thresholds live in `STUCK_MS`.
+- **server.js carries the newer features**: per-task `comments`, `log`
+  (change history, capped by `LOG_LIMIT`), `checklist`, `blockedBy`,
+  `repeat`. Closing a blocked task returns **409** from both writers
+  (`apiPatchTask` and `apiMoveBoard`); closing a repeating task spawns the
+  next occurrence in backlog (`spawnRecurring`). Presence is an in-memory
+  `Map` keyed by session token (45 s TTL, client heartbeats every 15 s);
+  the activity feed is a tail-read of `data/audit.log`. New UI goes through
+  `toast()` — never `alert()`; theme has three modes (`THEME_CYCLE`),
+  `auto` follows `prefers-color-scheme`.
+- Tests: `test/features2.py` covers the above. All three suites run
+  against an isolated copy (different port + `data/`), never the live
+  server — see README.

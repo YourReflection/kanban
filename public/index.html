@@ -6,11 +6,21 @@
 <title>Канбан</title>
 <script>
 // apply saved theme before first paint to avoid a flash of the wrong theme
-try {
-  document.documentElement.dataset.theme = localStorage.getItem('kb-theme') || 'dark';
-} catch (e) {
-  document.documentElement.dataset.theme = 'dark';
-}
+(function () {
+  var mode = 'auto';
+  try {
+    var stored = localStorage.getItem('kb-theme');
+    if (stored === 'light' || stored === 'dark' || stored === 'auto') mode = stored;
+  } catch (e) { /* private mode */ }
+  var resolved =
+    mode === 'auto'
+      ? window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches
+        ? 'dark'
+        : 'light'
+      : mode;
+  document.documentElement.dataset.theme = resolved;
+  document.documentElement.dataset.themeMode = mode;
+})();
 </script>
 <link rel="stylesheet" href="/vendor/pico.min.css">
 <link rel="stylesheet" href="/style.css">
@@ -44,7 +54,9 @@ try {
         <kbd>Ctrl K</kbd>
       </button>
       <span id="me-label" class="muted"></span>
+      <span id="presence" class="presence" title="Сейчас на доске"></span>
       <button id="btn-report" class="btn" hidden>Отчёт</button>
+      <button id="btn-activity" class="btn" hidden>Лента</button>
       <button id="btn-dashboard" class="btn" hidden>Дашборд</button>
       <button id="btn-trash" class="btn" hidden>Корзина</button>
       <button id="btn-users" class="btn" hidden>Пользователи</button>
