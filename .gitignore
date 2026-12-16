@@ -10,3 +10,8 @@ tools/sessions_out.json
 tools/sessions_today.json
 tools/sessions_today.md
 tools/sessions_current.json
+# cloudflared binary + tunnel runtime (tunnel.ps1 itself IS committed)
+bin/cloudflared.exe
+bin/tunnel.out
+bin/tunnel.err
+bin/tunnel-url.txt
