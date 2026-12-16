@@ -357,6 +357,18 @@ html[data-theme='dark'] .brand::before {
   color: var(--badge-high-ink);
 }
 
+#mine-pill.on {
+  background: var(--chip-bg);
+  border-color: var(--accent);
+  color: var(--chip-ink);
+}
+
+#stuck-pill.on {
+  background: var(--badge-att-bg);
+  border-color: var(--badge-att-ink);
+  color: var(--badge-att-ink);
+}
+
 /* ---------- board ---------- */
 
 .board {
@@ -1554,6 +1566,122 @@ html[data-theme='light'] .triage-dups-title {
   font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
   font-size: 10.5px;
   color: var(--muted);
+}
+
+/* ---------- list view (table) ---------- */
+
+.list-wrap {
+  width: 100%;
+  overflow-x: auto;
+}
+
+.list-table {
+  width: 100%;
+  border-collapse: collapse;
+  background: var(--surface);
+  border: 1px solid var(--line);
+  border-radius: 12px;
+  overflow: hidden;
+  font-size: 13.5px;
+}
+
+.list-table th {
+  text-align: left;
+  font-size: 11.5px;
+  font-weight: 650;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+  color: var(--muted);
+  background: var(--surface-2);
+  padding: 0.6rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+  white-space: nowrap;
+}
+
+.list-table td {
+  padding: 0.55rem 0.75rem;
+  border-bottom: 1px solid var(--line);
+  vertical-align: middle;
+}
+
+.list-table tbody tr:last-child td {
+  border-bottom: none;
+}
+
+.list-row {
+  cursor: pointer;
+  transition: background 0.1s ease;
+}
+
+.list-row:hover {
+  background: var(--hover);
+}
+
+.list-row.is-stuck td.li-title {
+  color: var(--badge-att-ink);
+}
+
+.li-seq {
+  font-family: ui-monospace, 'Cascadia Mono', Consolas, monospace;
+  font-size: 12px;
+  color: var(--muted);
+  white-space: nowrap;
+}
+
+.li-title {
+  font-weight: 600;
+  min-width: 260px;
+}
+
+.li-col {
+  display: inline-block;
+  border-radius: 99px;
+  padding: 0.08rem 0.6rem;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.li-col-backlog {
+  background: var(--col-backlog-bg);
+  color: var(--col-backlog-ink);
+}
+
+.li-col-work {
+  background: var(--col-work-bg);
+  color: var(--col-work-ink);
+}
+
+.li-col-review {
+  background: var(--col-review-bg);
+  color: var(--col-review-ink);
+}
+
+.li-col-done {
+  background: var(--col-done-bg);
+  color: var(--col-done-ink);
+}
+
+.li-who .chip {
+  margin-right: 0.25rem;
+}
+
+.li-vis {
+  white-space: nowrap;
+}
+
+.li-date {
+  white-space: nowrap;
+}
+
+.stuck-badge {
+  background: var(--badge-att-bg);
+  color: var(--badge-att-ink);
+}
+
+.list-empty {
+  padding: 3rem 1rem;
+  text-align: center;
 }
 
 /* ---------- dashboard ---------- */

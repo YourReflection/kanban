@@ -15,7 +15,15 @@ let lastDragAt = 0;
 let pasteHandler = null;
 let filterUserId = '';
 let filterPriority = '';
+let filterMine = false;
+let filterStuck = false;
 let paletteOpen = false;
+let viewMode = 'board';
+try {
+  if (localStorage.getItem('kb-view') === 'list') viewMode = 'list';
+} catch (e) {
+  /* private mode */
+}
 
 const $ = (s) => document.querySelector(s);
 
@@ -106,8 +114,22 @@ function renderUserFilter(admin) {
   };
 }
 
+const STUCK_MS = 7 * 24 * 3600 * 1000;
+
+function isStuck(t) {
+  if (t.column !== 'work' && t.column !== 'review') return false;
+  const ts = Date.parse(t.updatedAt || t.createdAt || '');
+  if (!ts) return false;
+  return Date.now() - ts > STUCK_MS;
+}
+
 function taskMatchesUserFilter(t) {
   if (filterPriority && t.priority !== filterPriority) return false;
+  if (filterMine) {
+    const me = state.me.id;
+    if (!(t.assignees.includes(me) || (t.history || []).some((h) => h.userId === me))) return false;
+  }
+  if (filterStuck && !isStuck(t)) return false;
   if (!filterUserId) return true;
   if (t.assignees.includes(filterUserId)) return true;
   return (t.history || []).some((h) => h.userId === filterUserId);
@@ -121,17 +143,112 @@ function pluralHigh(n) {
   return 'высоких';
 }
 
+function pluralStuck(n) {
+  const m10 = n % 10;
+  const m100 = n % 100;
+  if (m10 === 1 && m100 !== 11) return 'зависшая';
+  if (m10 >= 2 && m10 <= 4 && (m100 < 12 || m100 > 14)) return 'зависшие';
+  return 'зависших';
+}
+
 function renderPrioPill() {
   const pill = $('#prio-pill');
   const n = state.tasks.filter((t) => t.priority === 'high').length;
   if (!n) {
     pill.hidden = true;
     filterPriority = '';
+  } else {
+    pill.hidden = false;
+    pill.textContent = '⚡ ' + n + ' ' + pluralHigh(n);
+    pill.classList.toggle('on', filterPriority === 'high');
+  }
+
+  const stuckPill = $('#stuck-pill');
+  const stuck = state.tasks.filter(isStuck).length;
+  if (!stuck) {
+    stuckPill.hidden = true;
+    filterStuck = false;
+  } else {
+    stuckPill.hidden = false;
+    stuckPill.textContent = '⏳ ' + stuck + ' ' + pluralStuck(stuck);
+    stuckPill.classList.toggle('on', filterStuck);
+  }
+
+  const minePill = $('#mine-pill');
+  minePill.classList.toggle('on', filterMine);
+
+  const viewBtn = $('#btn-view');
+  viewBtn.textContent = viewMode === 'list' ? '▦ Доска' : '☰ Список';
+  viewBtn.title = viewMode === 'list' ? 'Вернуться к карточкам' : 'Список задач таблицей';
+}
+
+function priorityBadgeHtml(t) {
+  const pri = PRIORITIES.includes(t.priority) ? t.priority : 'medium';
+  if (pri === 'high') return '<span class="badge pri-high">Высокий</span>';
+  if (pri === 'low') return '<span class="badge pri-low">Низкий</span>';
+  return '<span class="badge pri-mid">Средний</span>';
+}
+
+function assigneesHtml(t) {
+  const chips = t.assignees
+    .map((id) => {
+      const u = userById(id);
+      return u ? '<span class="chip">' + esc(u.login) + '</span>' : '';
+    })
+    .join('');
+  return chips || '<span class="muted small">—</span>';
+}
+
+// list view: one table over all visible tasks (board-planner list mode)
+function renderList() {
+  const board = $('#board');
+  const admin = state.me.role === 'admin';
+  const order = { backlog: 0, work: 1, review: 2, done: 3 };
+  const tasks = state.tasks
+    .filter((t) => taskMatchesUserFilter(t))
+    .sort((a, b) => (order[a.column] ?? 9) - (order[b.column] ?? 9) || a.order - b.order);
+
+  if (!tasks.length) {
+    board.innerHTML = '<div class="list-empty muted">Под фильтр ничего не попало.</div>';
     return;
   }
-  pill.hidden = false;
-  pill.textContent = '⚡ ' + n + ' ' + pluralHigh(n);
-  pill.classList.toggle('on', filterPriority === 'high');
+
+  const rows = tasks
+    .map((t) => {
+      const stuck = isStuck(t);
+      const attCount = (t.attachments || []).length;
+      let vis = '';
+      if (admin && t.visibility) {
+        const hides = Object.values(t.visibility).filter((m) => m === 'hide').length;
+        const shows = Object.values(t.visibility).filter((m) => m === 'show').length;
+        if (hides) vis += '<span class="badge hide" title="Скрыта от ' + hides + ' чел.">✕ скрыта</span> ';
+        if (shows) vis += '<span class="badge show" title="Показана ' + shows + ' чел.">★ вне назначения</span>';
+      }
+      return (
+        '<tr data-id="' + esc(t.id) + '" class="list-row' + (stuck ? ' is-stuck' : '') + '">' +
+        '<td class="li-seq">№' + (t.seq != null ? t.seq : '—') + '</td>' +
+        '<td class="li-title">' + esc(t.title) +
+        (stuck ? ' <span class="badge stuck-badge" title="Больше 7 дней без изменений">⏳</span>' : '') +
+        '</td>' +
+        '<td><span class="li-col li-col-' + esc(t.column) + '">' +
+        esc(COLUMN_TITLES[t.column] || t.column) + '</span></td>' +
+        '<td>' + priorityBadgeHtml(t) + '</td>' +
+        '<td class="li-who">' + assigneesHtml(t) + (attCount ? ' <span class="badge att">📎' + attCount + '</span>' : '') + '</td>' +
+        '<td class="li-vis">' + vis + '</td>' +
+        '<td class="li-date muted small">' + fmtDate(t.updatedAt) + '</td>' +
+        '</tr>'
+      );
+    })
+    .join('');
+
+  board.innerHTML =
+    '<div class="list-wrap"><table class="list-table"><thead><tr>' +
+    '<th>№</th><th>Задача</th><th>Статус</th><th>Приоритет</th><th>Исполнители</th><th>Видимость</th><th>Изменено</th>' +
+    '</tr></thead><tbody>' + rows + '</tbody></table></div>';
+
+  board.querySelectorAll('.list-row').forEach((tr) => {
+    tr.addEventListener('click', () => openTaskModal(tr.dataset.id));
+  });
 }
 
 function renderBoard() {
@@ -140,6 +257,11 @@ function renderBoard() {
   sortables = [];
   board.innerHTML = '';
   const admin = state.me.role === 'admin';
+
+  if (viewMode === 'list') {
+    renderList();
+    return;
+  }
 
   for (const col of state.columns) {
     const tasks = state.tasks
@@ -854,6 +976,20 @@ function openPalette() {
     { label: 'Новая задача', hint: 'админ', run: () => openNewTaskModal(), adminOnly: true },
     { label: 'Отчёт за период', run: () => openReportModal(), adminOnly: true },
     { label: 'Дашборд', run: () => openDashboardModal(), adminOnly: true },
+    {
+      label: viewMode === 'list' ? 'Вид: доска (карточки)' : 'Вид: список (таблица)',
+      run: () => {
+        viewMode = viewMode === 'list' ? 'board' : 'list';
+        try {
+          localStorage.setItem('kb-view', viewMode);
+        } catch (e) {
+          /* private mode */
+        }
+        render();
+      },
+    },
+    { label: filterMine ? 'Показать все задачи' : 'Только мои задачи', run: () => { filterMine = !filterMine; render(); } },
+    { label: filterStuck ? 'Показать все задачи' : 'Только зависшие (>7 дней)', run: () => { filterStuck = !filterStuck; render(); } },
     { label: 'Корзина', run: () => openTrashModal(), adminOnly: true },
     { label: 'Пользователи', run: () => openUsersModal(), adminOnly: true },
     {
@@ -865,6 +1001,8 @@ function openPalette() {
       run: () => {
         filterUserId = '';
         filterPriority = '';
+        filterMine = false;
+        filterStuck = false;
         render();
       },
     },
@@ -1403,6 +1541,23 @@ function wireStatic() {
   $('#btn-report').addEventListener('click', openReportModal);
   $('#btn-dashboard').addEventListener('click', wrapAsync(openDashboardModal));
   $('#btn-search').addEventListener('click', openPalette);
+  $('#btn-view').addEventListener('click', () => {
+    viewMode = viewMode === 'list' ? 'board' : 'list';
+    try {
+      localStorage.setItem('kb-view', viewMode);
+    } catch (e) {
+      /* private mode */
+    }
+    render();
+  });
+  $('#mine-pill').addEventListener('click', () => {
+    filterMine = !filterMine;
+    render();
+  });
+  $('#stuck-pill').addEventListener('click', () => {
+    filterStuck = !filterStuck;
+    render();
+  });
   $('#btn-theme').addEventListener('click', () => {
     applyTheme(currentTheme() === 'dark' ? 'light' : 'dark');
   });

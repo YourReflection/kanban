@@ -39,3 +39,7 @@ The helper logs in as admin using `data/admin-credentials.txt`.
   are hand-rolled inline SVG (`dashDonut`, `dashBarChart`, `dashHBars`) —
   no chart library. Chart colors come from `--dash-*` CSS variables so both
   themes stay readable; don't hardcode hex in new charts.
+- List view is `renderList()` in `public/app.js`, gated by `viewMode`
+  ('board' | 'list', persisted as `kb-view`); shared row badges go through
+  `priorityBadgeHtml` / `assigneesHtml`. "Stuck" = `isStuck()` (work/review,
+  no update for 7 days) — thresholds live in `STUCK_MS`.

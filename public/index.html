@@ -55,7 +55,10 @@ try {
 
   <div class="toolbar">
     <button id="btn-new-task" class="btn primary" hidden>+ Задача</button>
+    <button id="btn-view" class="btn" title="Вид доски">☰ Список</button>
+    <button id="mine-pill" class="prio-pill" title="Только задачи, где я назначен или был назначен">👤 Мои</button>
     <button id="prio-pill" class="prio-pill" hidden title="Показать только высокий приоритет"></button>
+    <button id="stuck-pill" class="prio-pill" hidden title="В работе/на проверке дольше 7 дней без изменений"></button>
     <label class="filter-user" id="filter-user-wrap" hidden>
       <span class="muted small">Пользователь:</span>
       <select id="filter-user"></select>
