@@ -12,6 +12,13 @@ tools/sessions_today.md
 tools/sessions_current.json
 # cloudflared binary + tunnel runtime (tunnel.ps1 itself IS committed)
 bin/cloudflared*.exe
+# ngrok: бинарь, authtoken и runtime-файлы (ngrok-tunnel.ps1 сам закоммичен)
+bin/ngrok*.exe
+bin/ngrok-authtoken.txt
+bin/ngrok-url.txt
+bin/ngrok.out
+bin/ngrok.err
+bin/ngrok.log
 bin/tunnel.out
 bin/tunnel.err
 bin/tunnel-url.txt
