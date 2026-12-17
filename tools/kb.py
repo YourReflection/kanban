@@ -16,13 +16,17 @@ import http.cookiejar
 
 BASE = 'http://127.0.0.1:8099'
 HERE = os.path.dirname(os.path.abspath(__file__))
-CREDS = os.path.join(os.path.dirname(HERE), 'data', 'admin-credentials.txt')
+DATA_DIR = os.path.join(os.path.dirname(HERE), 'data')
+# учетка ИИ (opencode) предпочтительна; при ее отсутствии — админская
+CREDS = os.path.join(DATA_DIR, 'opencode-credentials.txt')
+FALLBACK_CREDS = os.path.join(DATA_DIR, 'admin-credentials.txt')
 QUEUE = os.path.join(HERE, 'next.json')
 
 
 def read_creds():
+    path = CREDS if os.path.exists(CREDS) else FALLBACK_CREDS
     creds = {}
-    with open(CREDS, encoding='utf-8') as f:
+    with open(path, encoding='utf-8') as f:
         for line in f:
             line = line.strip()
             if ': ' in line:
